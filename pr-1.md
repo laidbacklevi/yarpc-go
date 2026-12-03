@@ -28,7 +28,7 @@ What the later PRs fix, in the order of the table: a pool that ramps up one conn
 | `ScaleUpRamp` | time for the pool to grow under load for several connect times, and how many dials it makes |
 | `ScaleUpFailingDials` | how often the pool dials while every dial fails |
 
-`TryScaleUpIdle` has no single-connection case. With every goroutine on that one connection's counter, the same test binary measured about 26 ns an operation in some runs and about 42 ns in others, with no change to the code (one binary run three times on each of eight 4-core blocks: four blocks gave about 42 ns every time, three gave about 26 ns every time, and one gave 26, 42 and 27 ns in its three runs), which a comparison of two builds would read as a change.
+`TryScaleUpIdle` has no single-connection case. With every goroutine on that one connection's counter, the same test binary measured about 26 ns an operation in some runs and about 42 ns in others, with no change to the code (one binary run three times on each of eight 4-core blocks: four blocks gave about 42 ns every time (once with one sample of six at 27 ns), three gave about 26 ns every time, and one gave 26, 42 and 27 ns in its three runs), which a comparison of two builds would read as a change.
 
 `transport/grpc` and `transport/http`, with a real client and server on loopback:
 
