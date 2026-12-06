@@ -1,294 +1,439 @@
 ## Description
 
-Adds benchmarks for the dynamic connection pool that the gRPC and HTTP/2 transports share, so that changes to how the pool grows, picks and evicts connections can be measured against what it does today. **This PR changes no production code.**
+A scale-up adds one connection per trigger, and three things follow from that:
 
-The benchmarks use only APIs that exist on `main` (the transports' public API and their dial hooks), so the same files build and run unchanged against any revision. That is how the rest of this stack is measured: every "before" in the later PRs is this PR's code, run with the same harness on the same machine.
+- **Slow ramp.** For HTTP/2, each dial also holds the scale-up slot until it finishes, so a pool that is far under capacity needs one connect time per connection to catch up.
+- **gRPC connections that cannot serve yet.** A connection is added as soon as `grpc.Dial` returns, while it is still connecting, so the next requests can be routed to a connection that cannot carry them yet, or never will.
+- **Dial storms.** When a dial fails, the next request over the scale-up threshold starts another one, for as long as the load lasts. A destination that refuses connections is dialed as fast as the dials fail: **679 extra dials in a 410 ms spike from one HTTP/2 pool** (`H2PoolSpikeRefusedDials`, see Benchmarks).
+
+### What changes
+
+- **Sizing.** A scale-up is sized from the requests in flight: enough connections that the least loaded one ends up below the scale-up threshold, which is the size the pool reaches today by adding one connection per trigger, so **the pool a given load settles at does not change**; it gets there in one step instead of many. With the default configuration that is 69 streams per connection (a connection asks for another at 70 of 100). A load that is just over the threshold still adds exactly one connection, as before.
+- **Parallel dials.** Idle connections are reused first; the rest are dialed in parallel, at most 8 at a time and never beyond `MaxConnections`. The scale-up slot is held until the whole batch has finished, so scale-ups still do not overlap.
+- **Publish when ready.** `Pool.Ready` is an optional hook that waits until a dialed connection can carry requests. `Pool.AddReadyConn` publishes a connection only once `Ready` has succeeded; otherwise it closes the connection and counts a failed dial. The scaler and the min-connections fill use it. `AddConn` is unchanged and publishes at once, and `Pool.Start` still uses it, so startup does not block. `Ready` gets 5 s.
+- **gRPC `Ready`.** `waitForConnReady` waits for the channel to be connected, and gives up on a connection whose attempt failed (`TRANSIENT_FAILURE`) rather than leaving it in the pool to grpc-go's own retries: the pool dials again, after its backoff.
+- **HTTP/2 sets no `Ready` hook**: its connections are published as soon as they are dialed, as today, with no extra round trip before first use. It gets the sizing and the parallel dials.
+- **Backoff.** After a failed round of dials, `TryScaleUp` stays away from dialing. The backoff is 1 s after the first failed round, then 2, 4, 8, 16 and 30 s for each further one, every value spread by ±25% so pools that failed together do not retry together (the longest, 30 s, comes out between 22.5 and 37.5 s). It ends with the first dial that succeeds, and is measured on the monotonic clock, so a change of the system time can neither extend it nor cut it short. Failures within one round (the min-fill and the scale-up dial of a single `TryScaleUp`, or the dials of one parallel batch) count once, and a round in which at least one dial succeeded is not a failure.
+- **Only dialing is paused.** A round that starts during a backoff still reactivates an idle or draining connection if there is one, which dials nothing and keeps working when the destination refuses new connections but still serves the ones the pool has. The monitor's own min-fill is not held back: it runs once per monitor interval already.
+- **Cost while nothing fails is unchanged:** the backoff gate is checked after the existing "does the pool need to grow" test and costs one atomic load.
+- **No separate connection count.** The pool kept a `connCount`, set from the length of the connection list after every change. With connections now added from several goroutines at once, two stores can land in the opposite order to the changes and leave it behind the list. The scaler reads the length of the list itself instead, which cannot disagree with it.
+- **Metrics.** `<prefix>_scale_up_backoffs_total` counts the backoffs that start or lengthen. `<prefix>_dial_failures_total` now also counts a connection that was dialed but did not become ready in time (gRPC), since that is a failed attempt to get a usable connection; such a connection is not counted in `<prefix>_dials_total`.
+- **The idle-reactivation counter** is incremented as each connection is reactivated, not after the whole batch has been logged. `TestConnectionPoolIdleReactivation` reads it as soon as the connection is active again, and that gap is wide enough for it to fail now and then under CPU contention: with 24 copies of the test running at once on two CPUs it failed in 7 and 6 of 1,440 runs on `main` (two sets of runs), and in none of 1,440 runs in each of two sets with this PR, or with the whole stack.
 
 ### Stack
 
-This is part 1 of 5. The PRs are stacked as commits on a chain of branches, so until the earlier ones land the diff of a later PR also shows theirs: review only the last commit of each (`7ef08549` for this one).
+This is part 1 of 4. The PRs are stacked as commits on a chain of branches, so the diff of a later PR also shows the commits of the earlier ones: review only the last commit of each (`20589ffd` for this one, which is the first, so its diff is that commit).
 
 | # | PR | Branch | Change |
 |---|---|---|---|
-| **1** | **#2623** | `saurabhnegi/pool-1-benchmarks` (`7ef08549`) | **Benchmarks for the pool (no production change)** |
-| 2 | #2624 | `saurabhnegi/pool-2-scale-up` (`b711e86d`) | Scale up in parallel; back off from failed dials |
-| 3 | #2625 | `saurabhnegi/pool-3-grpc-ready` (`10afa28f`) | gRPC: send requests to connections that are ready |
-| 4 | #2626 | `saurabhnegi/pool-4-h2-first-dial` (`196fca89`) | HTTP/2: share the first dial; honor request deadlines while it runs |
-| 5 | #2627 | `saurabhnegi/pool-5-h2-conn-lifecycle` (`d23b5abe`) | HTTP/2: let a closing connection finish its requests; probe a silent one |
+| **1** | **#2624** | `saurabhnegi/pool-2-scale-up` (`20589ffd`) | **Scale up in parallel; back off from failed dials** |
+| 2 | #2625 | `saurabhnegi/pool-3-grpc-ready` (`6646f6c7`) | gRPC: send requests to connections that are ready |
+| 3 | #2626 | `saurabhnegi/pool-4-h2-first-dial` (`9166cac5`) | HTTP/2: share the first dial; honor request deadlines while it runs |
+| 4 | #2627 | `saurabhnegi/pool-5-h2-conn-lifecycle` (`5668491b`) | HTTP/2: let a closing connection finish its requests; probe a silent one |
 
-What the later PRs fix, in the order of the table: a pool that ramps up one connection at a time, publishes gRPC connections before they can carry requests, and dials a destination that refuses connections as fast as the dials fail (2); gRPC sending requests to connections that cannot serve (3); HTTP/2 requests overrunning their deadline behind the first dial (4); and, for HTTP/2, a GOAWAY aborting requests the server will still answer, and a connection that has died or never served being used until the transport's idle check closes it (5).
+Suggested reading order: `connpool/scaler.go` (`TryScaleUp`, `connsNeeded`, `dialConns`), `connpool/backoff.go`, `connpool/pool.go` (`AddReadyConn`, `publish`), then `grpc/peer.go` (`waitForConnReady`).
 
-### What is benchmarked
+### Behavior changes
 
-`transport/internal/connpool`, with fake connections and no network:
+- A scale-up can add several connections at once (at most 8 per round) when the load calls for them, instead of one per trigger. They are dialed together, so a destination sees up to 8 new connections at the same moment, only while the load is that far over capacity.
+- After a failed round of dials, request-triggered scale-up does not dial again for 0.75–1.25 s; after two failed rounds in a row it waits 1.5–2.5 s, then 3–5 s, 6–10 s, 12–20 s, and from the sixth round on 22.5–37.5 s, for as long as dials keep failing. The one trade-off is that a destination that recovers is re-dialed only when the backoff in force ends, which is at most 37.5 s after the last failed round, instead of at once; a pool below its minimum still refills on the monitor's normal interval.
+- The min-connections fill still dials one connection at a time, and for gRPC it now waits for each to be ready where it used to publish the connection as soon as `grpc.Dial` returned. It runs when a pool is below `MinConnections`, which for gRPC means after `MinConnections` has been raised at runtime (a gRPC connection that breaks stays in the pool and reconnects by itself), and it costs one handshake per missing connection: raising `MinConnections` from 1 to 10 at runtime, with each new connection taking 50 ms to become ready, refills the pool in 460 ms where `main` takes 52 ms (this PR waits for each of the nine new connections in turn, `main` lets them all connect at once); with 100 ms handshakes, 10 connections take 909 ms instead of 103 ms and 20 connections 1.92 s instead of 104 ms (a scratch test with real gRPC connections that is not part of this PR; three runs of each tree). Scale-ups under load, which is what a spike needs, dial in parallel. I left the fill serial so that its failure handling stays simple: the first failure ends it and starts the backoff.
+- gRPC: a connection the scaler adds is not visible to requests until it is connected, so requests stay on the connections that can serve them while new ones connect. One that has not connected within 5 s, or whose attempt fails, is closed and counted as a failed dial. A gRPC scale-up can therefore now fail, and the backoff applies to it too.
+- The cost of that: a burst that arrives within the time a new connection takes to connect is served by the connections that exist, where `main` queued part of it on the connecting one. With connects that are nearly instant (loopback) that makes the burst take longer (about +7% for 400 callers, see Benchmarks); with a 20 ms handshake the scenario does not differ.
+- Nothing else changes while dials succeed.
 
-| Benchmark | Measures |
-|---|---|
-| `PickConn`, `TryScaleUpIdle`, `TryScaleUpSaturated` | what every request pays to pick a connection and ask whether the pool must grow, for 1, 4, 16 and 50 connections (`TryScaleUpIdle`: 4, 16 and 50, see below) |
-| `ScaleUpRamp` | time for the pool to grow under load for several connect times, and how many dials it makes |
-| `ScaleUpFailingDials` | how often the pool dials while every dial fails |
+Existing tests: with `connCount` gone, the two assertions in `pool_test.go` that compared it with the length of the connection list and the two lines in `scaler_test.go` that kept it in step by hand are deleted. `TestInFlightMetrics_NilSafe` and `TestInFlightMetrics_RegisteredWithTags` also cover the new counter. One comment in a gRPC test helper changed (it mirrors `newPeer`'s wiring and now says it leaves `Ready` unset). No other assertion changed.
 
-`TryScaleUpIdle` has no single-connection case. With every goroutine on that one connection's counter, the same test binary measured about 26 ns an operation in some runs and about 42 ns in others, with no change to the code (one binary run three times on each of eight 4-core blocks: four blocks gave about 42 ns every time (once with one sample of six at 27 ns), three gave about 26 ns every time, and one gave 26, 42 and 27 ns in its three runs), which a comparison of two builds would read as a change.
+### Benchmarks
 
-`transport/grpc` and `transport/http`, with a real client and server on loopback:
+The benchmarks in this section, except the ones marked as existing benchmarks, come from a harness that is not part of this series: three `_test.go` files that add benchmarks and no production code, on the branch `saurabhnegi/pool-1-benchmarks` (#2623, not proposed for merge; I can send it as a PR of its own if you want it in the repository). They use only APIs that `main` has, so the same files build and run against any revision, and they were run unchanged on every tree below. The scenarios run only with `POOL_SCENARIOS=1`, for example `POOL_SCENARIOS=1 go test ./transport/grpc -run '^$' -bench BenchmarkPool -benchmem -count 10`.
 
-| Scenario (`BenchmarkPool…` / `BenchmarkH2Pool…`) | gRPC | HTTP/2 | Measures |
-|---|:-:|:-:|---|
-| `SteadyState` | yes | yes | the cost of a call on a warm pool, with 1, 32 and 256 callers |
-| `ColdStart` | yes | yes | a burst of calls on a peer with no usable connection yet, with slow connects or a slow handshake |
-| `ColdStartDeadline` | | yes | the same burst when the calls' deadline is shorter than the connect time: do they return at their deadline? |
-| `Ramp` | yes | yes | how fast the pool grows under a steady load that needs several connections, with slow connects |
-| `Spike` | yes | yes | a warm pool of one connection hit by a load that needs several |
-| `SpikeRefusedDials` | yes | yes | the same spike while every new dial is refused |
-| `HungListener` | | yes | the same spike while new connections reach a server that accepts them and never answers |
-| `ServerStreamLimit` | | yes | a burst larger than the stream limit the server advertises on its one connection |
-| `GracefulGoAway` | | yes | the server sends a graceful GOAWAY while requests are in flight |
-| `HalfOpen` | | yes | the only connection stops answering without closing |
-| `BrokenConnection` | yes | | one of several connections breaks and cannot reconnect |
+Before = `main` plus the harness, after = this PR plus the harness; same machine, 10 runs each, medians; `benchstat` prints the change only where the difference is significant (p ≤ 0.05) and `~` where it is not.
 
-Each scenario builds a new client per iteration, because what is measured is how a pool behaves from a given starting point. Besides `ns/op`, `B/op` and `allocs/op` they report what matters for the scenario (`burst-ms`, `ramp-ms`, `spike-ms`, `overshoot-ms`, `recover-ms`, `inflight-failed`, `err/op`, `conns`, `dials`, `extra-dials`); the file headers define each one.
+**Pool growing under load, fake connections (`ScaleUpRamp`: a pool of one connection hit by 600 callers; ramp-ms = time to have 9 connections)**
 
-### Running them
+| Benchmark | Metric | Before | After | Change |
+|---|---|---|---|---|
+| `ScaleUpRamp/connect=0s` | ramp-ms | 5.593 | 3.913 | -30.04% (p=0.000 n=10) |
+| `ScaleUpRamp/connect=0s` | dials | 9.000 | 9.000 | ~ (p=1.000 n=10) |
+| `ScaleUpRamp/connect=0s` | sec/op | 10.899m | 8.945m | -17.93% (p=0.000 n=10) |
+| `ScaleUpRamp/connect=0s` | allocs/op | 1.345k | 1.351k | +0.45% (p=0.001 n=10) |
+| `ScaleUpRamp/connect=25ms` | ramp-ms | 217.20 | 53.99 | -75.14% (p=0.000 n=10) |
+| `ScaleUpRamp/connect=25ms` | dials | 9.000 | 9.000 | ~ (p=1.000 n=10) |
+| `ScaleUpRamp/connect=25ms` | sec/op | 219.78m | 57.24m | -73.96% (p=0.000 n=10) |
+| `ScaleUpRamp/connect=25ms` | allocs/op | 1.367k | 1.365k | ~ (p=0.386 n=10) |
+| `ScaleUpRamp/connect=5ms` | ramp-ms | 49.22 | 12.72 | -74.15% (p=0.000 n=10) |
+| `ScaleUpRamp/connect=5ms` | dials | 9.000 | 9.000 | ~ (p=1.000 n=10) |
+| `ScaleUpRamp/connect=5ms` | sec/op | 54.01m | 17.60m | -67.41% (p=0.000 n=10) |
+| `ScaleUpRamp/connect=5ms` | allocs/op | 1.367k | 1.366k | -0.07% (p=0.013 n=10) |
 
-The per-request benchmarks and the steady-state ones run with the default invocation, which is what CI repeats for every changed package. The scenarios take wall-clock time per iteration, so they run only when `POOL_SCENARIOS` is set and are skipped otherwise.
+**`ScaleUpFailingDials`: every dial fails under load for 400 ms (fake connections)**
 
+| Benchmark | Metric | Before | After | Change |
+|---|---|---|---|---|
+| `ScaleUpFailingDials` | dial-attempts | 77.000 | 1.167 | -98.49% (p=0.000 n=10) |
+| `ScaleUpFailingDials` | sec/op | 403.5m | 403.1m | ~ (p=0.052 n=10) |
+| `ScaleUpFailingDials` | B/op | 61.70Ki | 30.68Ki | -50.28% (p=0.000 n=10) |
+| `ScaleUpFailingDials` | allocs/op | 897.0 | 439.0 | -51.06% (p=0.000 n=10) |
+
+**gRPC, real server**
+
+| Benchmark | Metric | Before | After | Change |
+|---|---|---|---|---|
+| `PoolColdStart/handshake=20ms/burst=1` | burst-ms | 20.42 | 20.42 | ~ (p=0.845 n=10) |
+| `PoolColdStart/handshake=20ms/burst=1` | err/op | 0.000 | 0.000 | ~ (p=1.000 n=10) |
+| `PoolColdStart/handshake=20ms/burst=64` | burst-ms | 21.54 | 21.48 | ~ (p=0.288 n=10) |
+| `PoolColdStart/handshake=20ms/burst=64` | err/op | 0.000 | 0.000 | ~ (p=1.000 n=10) |
+| `PoolRamp/handshake=0s` | ramp-ms | 26.00 | 17.11 | -34.19% (p=0.000 n=10) |
+| `PoolRamp/handshake=0s` | dials | 8.000 | 8.000 | ~ (p=1.000 n=10) |
+| `PoolRamp/handshake=20ms` | ramp-ms | 59.02 | 50.70 | -14.10% (p=0.000 n=10) |
+| `PoolRamp/handshake=20ms` | dials | 8.000 | 8.000 | ~ (p=1.000 n=10) |
+| `PoolSpike/handshake=0s` | spike-ms | 136.3 | 146.0 | +7.08% (p=0.000 n=10) |
+| `PoolSpike/handshake=0s` | conns | 6.000 | 6.000 | ~ (p=1.000 n=10) |
+| `PoolSpike/handshake=0s` | extra-dials | 5.000 | 5.000 | ~ (p=1.000 n=10) |
+| `PoolSpike/handshake=0s` | err/op | 0.000 | 0.000 | ~ (p=1.000 n=10) |
+| `PoolSpike/handshake=20ms` | spike-ms | 151.4 | 151.6 | ~ (p=0.565 n=10) |
+| `PoolSpike/handshake=20ms` | conns | 6.000 | 6.000 | ~ (p=1.000 n=10) |
+| `PoolSpike/handshake=20ms` | extra-dials | 5.000 | 5.000 | ~ (p=1.000 n=10) |
+| `PoolSpike/handshake=20ms` | err/op | 0.000 | 0.000 | ~ (p=1.000 n=10) |
+| `PoolSpikeRefusedDials` | spike-ms | 64.74 | 423.85 | +554.70% (p=0.000 n=10) |
+| `PoolSpikeRefusedDials` | conns | 2.667 | 1.000 | -62.50% (p=0.000 n=10) |
+| `PoolSpikeRefusedDials` | extra-dials | 1.667 | 1.000 | -40.01% (p=0.000 n=10) |
+| `PoolSpikeRefusedDials` | err/op | 875.8m | 0.0m | -100.00% (p=0.000 n=10) |
+| `PoolSteadyState/callers=256` | conns | 4.000 | 4.000 | ~ (p=1.000 n=10) |
+| `PoolSteadyState/callers=256` | err/op | 0.000 | 0.000 | ~ (p=1.000 n=10) |
+
+**HTTP/2, real server**
+
+| Benchmark | Metric | Before | After | Change |
+|---|---|---|---|---|
+| `H2PoolRamp/connect=0s` | ramp-ms | 15.060 | 7.732 | -48.66% (p=0.000 n=10) |
+| `H2PoolRamp/connect=0s` | dials | 8.000 | 8.000 | ~ (p=1.000 n=10) |
+| `H2PoolRamp/connect=20ms` | ramp-ms | 174.60 | 46.81 | -73.19% (p=0.000 n=10) |
+| `H2PoolRamp/connect=20ms` | dials | 8.000 | 8.000 | ~ (p=1.000 n=10) |
+| `H2PoolSpike/connect=20ms` | spike-ms | 148.4 | 146.8 | -1.08% (p=0.000 n=10) |
+| `H2PoolSpike/connect=20ms` | conns | 6.000 | 6.000 | ~ (p=1.000 n=10) |
+| `H2PoolSpike/connect=20ms` | extra-dials | 5.000 | 5.000 | ~ (p=1.000 n=10) |
+| `H2PoolSpike/connect=20ms` | err/op | 0.000 | 0.000 | ~ (p=1.000 n=10) |
+| `H2PoolSpike/handshake=20ms` | spike-ms | 130.6 | 131.6 | ~ (p=0.839 n=10) |
+| `H2PoolSpike/handshake=20ms` | conns | 6.000 | 6.000 | ~ (p=1.000 n=10) |
+| `H2PoolSpike/handshake=20ms` | extra-dials | 5.000 | 5.000 | ~ (p=1.000 n=10) |
+| `H2PoolSpike/handshake=20ms` | err/op | 0.000 | 0.000 | ~ (p=1.000 n=10) |
+| `H2PoolSpike/instant` | spike-ms | 129.8 | 131.7 | ~ (p=0.224 n=10) |
+| `H2PoolSpike/instant` | conns | 6.000 | 6.000 | ~ (p=1.000 n=10) |
+| `H2PoolSpike/instant` | extra-dials | 5.000 | 5.000 | ~ (p=1.000 n=10) |
+| `H2PoolSpike/instant` | err/op | 0.000 | 0.000 | ~ (p=1.000 n=10) |
+| `H2PoolSpikeRefusedDials` | spike-ms | 413.5 | 414.1 | ~ (p=0.078 n=10) |
+| `H2PoolSpikeRefusedDials` | conns | 1.000 | 1.000 | ~ (p=1.000 n=10) |
+| `H2PoolSpikeRefusedDials` | extra-dials | 679.300 | 1.667 | -99.75% (p=0.000 n=10) |
+| `H2PoolSpikeRefusedDials` | err/op | 0.000 | 0.000 | ~ (p=1.000 n=10) |
+| `H2PoolSteadyState/callers=256` | conns | 4.000 | 4.000 | ~ (p=1.000 n=10) |
+| `H2PoolSteadyState/callers=256` | err/op | 0.000 | 0.000 | ~ (p=1.000 n=10) |
+
+The scenario rows that differ, repeated with every tree of the stack run in rotating order, 8 rounds on the whole machine (before = `main`):
+
+**gRPC, interleaved runs**
+
+| Benchmark | Metric | Before | After | Change |
+|---|---|---|---|---|
+| `PoolRamp/handshake=0s` | ramp-ms | 26.59 | 19.02 | -28.50% (p=0.000 n=8) |
+| `PoolRamp/handshake=0s` | sec/op | 34.59m | 43.45m | +25.61% (p=0.000 n=8) |
+| `PoolRamp/handshake=20ms` | ramp-ms | 59.72 | 51.33 | -14.05% (p=0.000 n=8) |
+| `PoolRamp/handshake=20ms` | sec/op | 67.39m | 66.22m | -1.74% (p=0.007 n=8) |
+| `PoolSpike/handshake=0s` | spike-ms | 140.6 | 149.4 | +6.29% (p=0.001 n=8) |
+| `PoolSpike/handshake=0s` | sec/op | 141.2m | 150.4m | +6.52% (p=0.001 n=8) |
+| `PoolSpike/handshake=20ms` | spike-ms | 153.4 | 154.2 | ~ (p=0.314 n=8) |
+| `PoolSpike/handshake=20ms` | sec/op | 154.0m | 155.0m | ~ (p=0.279 n=8) |
+
+**HTTP/2, interleaved runs**
+
+| Benchmark | Metric | Before | After | Change |
+|---|---|---|---|---|
+| `H2PoolRamp/connect=0s` | ramp-ms | 15.475 | 8.732 | -43.58% (p=0.000 n=8) |
+| `H2PoolRamp/connect=0s` | sec/op | 22.31m | 19.22m | -13.85% (p=0.000 n=8) |
+| `H2PoolRamp/connect=20ms` | ramp-ms | 174.25 | 47.34 | -72.83% (p=0.000 n=8) |
+| `H2PoolRamp/connect=20ms` | sec/op | 180.60m | 59.85m | -66.86% (p=0.000 n=8) |
+| `H2PoolSpike/connect=20ms` | spike-ms | 146.5 | 146.4 | ~ (p=0.587 n=8) |
+| `H2PoolSpike/connect=20ms` | sec/op | 146.8m | 146.8m | ~ (p=0.645 n=8) |
+| `H2PoolSpike/handshake=20ms` | spike-ms | 127.5 | 128.1 | ~ (p=0.780 n=8) |
+| `H2PoolSpike/handshake=20ms` | sec/op | 127.9m | 128.5m | ~ (p=0.798 n=8) |
+| `H2PoolSpike/instant` | spike-ms | 127.3 | 128.3 | ~ (p=0.523 n=8) |
+| `H2PoolSpike/instant` | sec/op | 127.8m | 128.7m | ~ (p=0.574 n=8) |
+
+What the tables show:
+
+- **Where a pool settles does not move.** `conns` is 4 at 256 callers and 6 after a 400-caller spike, with 5 extra dials, for both transports, as on `main`.
+- **HTTP/2 catches up faster.** `H2PoolRamp` has 9 connections in 47 ms instead of 175 ms with 20 ms connects (−73%), and in 8 ms instead of 15 ms with instant connects. With fake connections, `ScaleUpRamp` takes 54 ms instead of 217 ms at 25 ms connect time, with the same 9 dials.
+- **gRPC gains less on the ramp** (`PoolRamp` `ramp-ms`: −34% with an instant handshake, −14% with 20 ms), because its dials never held the scale-up slot: what is left to gain there is the sizing. For gRPC the point of this PR is the next item.
+- **Dial storms stop.** While every dial fails, `ScaleUpFailingDials` makes 1.2 dial attempts in 400 ms instead of 77, and `H2PoolSpikeRefusedDials` 1.7 extra dials instead of 679 (every call still succeeds).
+- **gRPC against a destination that refuses new connections** (`PoolSpikeRefusedDials`): no call fails any more (`err/op` 0.88 → 0). `sec/op` goes from 65 ms to 424 ms, and `B/op` and `allocs/op` rise by 128%, because the calls that used to fail at once, on connections that had never connected, now wait for the one connection that serves and carries the whole spike, and are served. That is the change working, not a slowdown.
+- **Warm pools.** The collapsed lists below show gRPC `PoolSteadyState/callers=1` 5.6% slower for this PR in the sequential runs, and `H2PoolSteadyState/callers=1` and `256` 4.7% and 5.8% faster. This PR does not change what a request does on a warm pool, the same code run twice in sequence moves those rows by up to 5%, and in the interleaved runs, which alternate the builds, no gRPC or HTTP/2 row changes significantly (see the interleaved lists under the Test Plan).
+- **A tail that is gone.** On `main`, 5 of 28 runs of `H2PoolSpike/handshake=20ms` (three separate sets of runs) took between 232 ms and 1.1 s instead of the usual 125–138 ms; none of the 72 runs of this PR and the ones after it took more than 133 ms. Most runs of `main` are not slow, so the median of this row, which `benchstat` compares, does not move.
+
+**Two gRPC rows with an instant handshake take longer, and both come from the same change.** A connection the scaler adds is no longer used until it is connected, where `main` used it from the moment it was dialed: calls that arrive while it connects now queue on the connections that exist, instead of on the new one.
+
+- `PoolSpike/handshake=0s` (400 callers calling within a few milliseconds): **+7% in the sequential run above, +6.5% interleaved** (141 → 150 ms, p = 0.001). Sampling the pool every millisecond (a scratch patch to the benchmark that is not part of this PR; 109 iterations on `main`, 96 here) shows why. By the time the first calls of all 400 callers are in flight (a median 4.2 ms after the start), `main` has sent a median 10% of them (mean 21%, over 30% in a third of the iterations) to a connection other than the warm one: its second connection is visible to requests after a median 3.5 ms, before it is connected (it is ready after a median 5.0 ms), so those calls queue on it while it connects. This PR publishes a connection once it is ready (a median 4.8 ms in), so by then it has sent a median 0% (mean 4.6%) to other connections, and the rest wait on the warm connection, which serves 100 calls at a time in rounds of the 20 ms hold. The effect is about as large as the time a connection takes to become ready: with a 20 ms handshake the same scenario does not differ significantly, in the sequential run or interleaved.
+- `PoolRamp/handshake=0s`: `ramp-ms` (time to 9 connected connections) is 34% lower (28% interleaved) but `sec/op`, which also includes stopping the 600 callers and waiting for the calls they have in flight, is 19% higher (33.1 → 39.5 ms; 26% interleaved, 34.6 → 43.5 ms). Timing the phases of an iteration (a scratch patch that is not in this PR; 10 runs each): the ramp takes 27.1 → 18.1 ms and the wait for the calls in flight 7.4 → 26.0 ms. When the ninth connection is ready (a median 27 ms in), `main` has the 600 calls spread over its connections, because it sent calls to each connection as it was dialed: sorted from the busiest, the median counts of 39 iterations are 75, 73, 67, 67, 66, 65, 64, 64, 62. Here, when the ninth is ready (a median 19 ms in; 27 iterations), a median 497 calls are still queued behind the 100-stream limit of the warm connection and 98 are on the second, and the other seven carry 2 or fewer each (medians), since the calls had all been sent before those were connected. With a 20 ms handshake `sec/op` is 2% lower.
+
+So `ramp-ms` for gRPC counts connected connections, and `main` had load on its connections earlier than it had them connected. The cost is what keeps calls off connections that fail (88% of calls failed in `PoolSpikeRefusedDials`) or hang, and it is largest when connecting takes about as long as the burst takes to arrive, which is not the case with real connects.
+
+<details><summary>Changed rows, before = `main`: `transport/internal/connpool` (13 changed, 6 unchanged)</summary>
+
+| Benchmark | Metric | Before | After | Change |
+|---|---|---|---|---|
+| `ScaleUpFailingDials` | dial-attempts | 77.000 | 1.167 | -98.49% (p=0.000 n=10) |
+| `ScaleUpFailingDials` | B/op | 61.70Ki | 30.68Ki | -50.28% (p=0.000 n=10) |
+| `ScaleUpFailingDials` | allocs/op | 897.0 | 439.0 | -51.06% (p=0.000 n=10) |
+| `ScaleUpRamp/connect=0s` | sec/op | 10.899m | 8.945m | -17.93% (p=0.000 n=10) |
+| `ScaleUpRamp/connect=0s` | ramp-ms | 5.593 | 3.913 | -30.04% (p=0.000 n=10) |
+| `ScaleUpRamp/connect=0s` | allocs/op | 1.345k | 1.351k | +0.45% (p=0.001 n=10) |
+| `ScaleUpRamp/connect=25ms` | sec/op | 219.78m | 57.24m | -73.96% (p=0.000 n=10) |
+| `ScaleUpRamp/connect=25ms` | ramp-ms | 217.20 | 53.99 | -75.14% (p=0.000 n=10) |
+| `ScaleUpRamp/connect=25ms` | B/op | 95.47Ki | 94.57Ki | -0.95% (p=0.000 n=10) |
+| `ScaleUpRamp/connect=5ms` | sec/op | 54.01m | 17.60m | -67.41% (p=0.000 n=10) |
+| `ScaleUpRamp/connect=5ms` | ramp-ms | 49.22 | 12.72 | -74.15% (p=0.000 n=10) |
+| `ScaleUpRamp/connect=5ms` | B/op | 96.02Ki | 94.72Ki | -1.36% (p=0.000 n=10) |
+| `ScaleUpRamp/connect=5ms` | allocs/op | 1.367k | 1.366k | -0.07% (p=0.013 n=10) |
+
+</details>
+
+<details><summary>Changed rows, before = `main`: `transport/grpc` (27 changed, 43 unchanged)</summary>
+
+| Benchmark | Metric | Before | After | Change |
+|---|---|---|---|---|
+| `PoolBrokenConnection` | sec/op | 3.708m | 3.636m | -1.94% (p=0.000 n=10) |
+| `PoolBrokenConnection` | err/op | 885.7m | 887.2m | +0.17% (p=0.014 n=10) |
+| `PoolBrokenConnection` | B/op | 1.855Mi | 1.860Mi | +0.22% (p=0.004 n=10) |
+| `PoolBrokenConnection` | allocs/op | 22.74k | 22.70k | -0.18% (p=0.023 n=10) |
+| `PoolColdStart/handshake=0s/burst=1` | sec/op | 327.0µ | 316.0µ | -3.38% (p=0.000 n=10) |
+| `PoolColdStart/handshake=0s/burst=1` | burst-ms | 218.1m | 209.7m | -3.87% (p=0.000 n=10) |
+| `PoolRamp/handshake=0s` | sec/op | 33.11m | 39.45m | +19.17% (p=0.000 n=10) |
+| `PoolRamp/handshake=0s` | ramp-ms | 26.00 | 17.11 | -34.19% (p=0.000 n=10) |
+| `PoolRamp/handshake=0s` | B/op | 26.38Mi | 15.31Mi | -41.98% (p=0.000 n=10) |
+| `PoolRamp/handshake=0s` | allocs/op | 390.8k | 220.3k | -43.62% (p=0.000 n=10) |
+| `PoolRamp/handshake=20ms` | sec/op | 66.91m | 65.52m | -2.09% (p=0.011 n=10) |
+| `PoolRamp/handshake=20ms` | ramp-ms | 59.02 | 50.70 | -14.10% (p=0.000 n=10) |
+| `PoolRamp/handshake=20ms` | B/op | 41.70Mi | 27.09Mi | -35.03% (p=0.000 n=10) |
+| `PoolRamp/handshake=20ms` | allocs/op | 634.2k | 409.2k | -35.48% (p=0.000 n=10) |
+| `PoolSpike/handshake=0s` | sec/op | 136.9m | 146.7m | +7.13% (p=0.000 n=10) |
+| `PoolSpike/handshake=0s` | spike-ms | 136.3 | 146.0 | +7.08% (p=0.000 n=10) |
+| `PoolSpike/handshake=0s` | B/op | 31.16Mi | 31.27Mi | +0.36% (p=0.000 n=10) |
+| `PoolSpike/handshake=0s` | allocs/op | 478.2k | 480.4k | +0.44% (p=0.000 n=10) |
+| `PoolSpike/handshake=20ms` | allocs/op | 477.8k | 480.5k | +0.56% (p=0.000 n=10) |
+| `PoolSpikeRefusedDials` | sec/op | 65.29m | 424.51m | +550.19% (p=0.000 n=10) |
+| `PoolSpikeRefusedDials` | conns | 2.667 | 1.000 | -62.50% (p=0.000 n=10) |
+| `PoolSpikeRefusedDials` | err/op | 875.8m | 0.0m | -100.00% (p=0.000 n=10) |
+| `PoolSpikeRefusedDials` | extra-dials | 1.667 | 1.000 | -40.01% (p=0.000 n=10) |
+| `PoolSpikeRefusedDials` | spike-ms | 64.74 | 423.85 | +554.70% (p=0.000 n=10) |
+| `PoolSpikeRefusedDials` | B/op | 13.00Mi | 29.64Mi | +128.02% (p=0.000 n=10) |
+| `PoolSpikeRefusedDials` | allocs/op | 206.4k | 471.9k | +128.62% (p=0.000 n=10) |
+| `PoolSteadyState/callers=1` | sec/op | 41.98µ | 44.35µ | +5.64% (p=0.003 n=10) |
+
+</details>
+
+<details><summary>Changed rows, before = `main`: `transport/http` scenarios (20 changed, 76 unchanged)</summary>
+
+| Benchmark | Metric | Before | After | Change |
+|---|---|---|---|---|
+| `H2PoolColdStart/handshake=20ms/burst=64` | B/op | 774.1Ki | 771.6Ki | -0.33% (p=0.009 n=10) |
+| `H2PoolColdStart/instant/burst=64` | sec/op | 1.255m | 1.151m | -8.33% (p=0.009 n=10) |
+| `H2PoolColdStart/instant/burst=64` | burst-ms | 1.218 | 1.116 | -8.34% (p=0.009 n=10) |
+| `H2PoolHungListener` | err/op | 338.4m | 341.1m | +0.81% (p=0.037 n=10) |
+| `H2PoolRamp/connect=0s` | sec/op | 21.74m | 18.55m | -14.66% (p=0.000 n=10) |
+| `H2PoolRamp/connect=0s` | ramp-ms | 15.060 | 7.732 | -48.66% (p=0.000 n=10) |
+| `H2PoolRamp/connect=0s` | B/op | 15.90Mi | 11.01Mi | -30.75% (p=0.000 n=10) |
+| `H2PoolRamp/connect=0s` | allocs/op | 179.2k | 123.4k | -31.11% (p=0.000 n=10) |
+| `H2PoolRamp/connect=20ms` | sec/op | 180.38m | 59.06m | -67.26% (p=0.000 n=10) |
+| `H2PoolRamp/connect=20ms` | ramp-ms | 174.60 | 46.81 | -73.19% (p=0.000 n=10) |
+| `H2PoolRamp/connect=20ms` | B/op | 139.71Mi | 21.51Mi | -84.61% (p=0.000 n=10) |
+| `H2PoolRamp/connect=20ms` | allocs/op | 1612.6k | 245.7k | -84.76% (p=0.000 n=10) |
+| `H2PoolServerStreamLimit` | allocs/op | 261.0k | 262.4k | +0.57% (p=0.015 n=10) |
+| `H2PoolSpike/connect=20ms` | sec/op | 148.7m | 147.1m | -1.08% (p=0.000 n=10) |
+| `H2PoolSpike/connect=20ms` | spike-ms | 148.4 | 146.8 | -1.08% (p=0.000 n=10) |
+| `H2PoolSpike/handshake=20ms` | allocs/op | 256.7k | 256.5k | -0.08% (p=0.005 n=10) |
+| `H2PoolSpikeRefusedDials` | extra-dials | 679.300 | 1.667 | -99.75% (p=0.000 n=10) |
+| `H2PoolSpikeRefusedDials` | allocs/op | 257.1k | 254.2k | -1.16% (p=0.000 n=10) |
+| `H2PoolSteadyState/callers=1` | sec/op | 39.81µ | 37.96µ | -4.65% (p=0.043 n=10) |
+| `H2PoolSteadyState/callers=256` | sec/op | 9.615µ | 9.062µ | -5.75% (p=0.000 n=10) |
+
+</details>
+
+<details><summary>Interleaved scenario runs, rows that changed, before = `main`: `transport/grpc` (17 changed, 27 unchanged)</summary>
+
+| Benchmark | Metric | Before | After | Change |
+|---|---|---|---|---|
+| `PoolColdStart/handshake=0s/burst=64` | B/op | 1.282Mi | 1.279Mi | -0.22% (p=0.028 n=8) |
+| `PoolColdStart/handshake=20ms/burst=64` | B/op | 1.274Mi | 1.264Mi | -0.83% (p=0.028 n=8) |
+| `PoolColdStart/handshake=20ms/burst=64` | allocs/op | 15.82k | 15.82k | -0.03% (p=0.016 n=8) |
+| `PoolRamp/handshake=0s` | sec/op | 34.59m | 43.45m | +25.61% (p=0.000 n=8) |
+| `PoolRamp/handshake=0s` | ramp-ms | 26.59 | 19.02 | -28.50% (p=0.000 n=8) |
+| `PoolRamp/handshake=0s` | B/op | 27.41Mi | 15.30Mi | -44.19% (p=0.000 n=8) |
+| `PoolRamp/handshake=0s` | allocs/op | 402.0k | 218.2k | -45.72% (p=0.000 n=8) |
+| `PoolRamp/handshake=20ms` | sec/op | 67.39m | 66.22m | -1.74% (p=0.007 n=8) |
+| `PoolRamp/handshake=20ms` | ramp-ms | 59.72 | 51.33 | -14.05% (p=0.000 n=8) |
+| `PoolRamp/handshake=20ms` | B/op | 40.83Mi | 27.19Mi | -33.39% (p=0.000 n=8) |
+| `PoolRamp/handshake=20ms` | allocs/op | 613.3k | 407.7k | -33.52% (p=0.000 n=8) |
+| `PoolSpike/handshake=0s` | sec/op | 141.2m | 150.4m | +6.52% (p=0.001 n=8) |
+| `PoolSpike/handshake=0s` | spike-ms | 140.6 | 149.4 | +6.29% (p=0.001 n=8) |
+| `PoolSpike/handshake=0s` | B/op | 31.39Mi | 31.69Mi | +0.95% (p=0.000 n=8) |
+| `PoolSpike/handshake=0s` | allocs/op | 478.3k | 481.3k | +0.63% (p=0.000 n=8) |
+| `PoolSpike/handshake=20ms` | B/op | 31.45Mi | 31.62Mi | +0.53% (p=0.005 n=8) |
+| `PoolSpike/handshake=20ms` | allocs/op | 477.7k | 480.9k | +0.67% (p=0.000 n=8) |
+
+</details>
+
+<details><summary>Interleaved scenario runs, rows that changed, before = `main`: `transport/http` scenarios (9 changed, 37 unchanged)</summary>
+
+| Benchmark | Metric | Before | After | Change |
+|---|---|---|---|---|
+| `H2PoolRamp/connect=0s` | sec/op | 22.31m | 19.22m | -13.85% (p=0.000 n=8) |
+| `H2PoolRamp/connect=0s` | ramp-ms | 15.475 | 8.732 | -43.58% (p=0.000 n=8) |
+| `H2PoolRamp/connect=0s` | B/op | 16.36Mi | 11.56Mi | -29.37% (p=0.000 n=8) |
+| `H2PoolRamp/connect=0s` | allocs/op | 182.6k | 128.2k | -29.80% (p=0.000 n=8) |
+| `H2PoolRamp/connect=20ms` | sec/op | 180.60m | 59.85m | -66.86% (p=0.000 n=8) |
+| `H2PoolRamp/connect=20ms` | ramp-ms | 174.25 | 47.34 | -72.83% (p=0.000 n=8) |
+| `H2PoolRamp/connect=20ms` | B/op | 136.54Mi | 22.17Mi | -83.76% (p=0.000 n=8) |
+| `H2PoolRamp/connect=20ms` | allocs/op | 1558.7k | 251.3k | -83.88% (p=0.000 n=8) |
+| `H2PoolSpike/connect=20ms` | allocs/op | 255.6k | 255.4k | -0.09% (p=0.003 n=8) |
+
+</details>
+
+CI's `benchcompare` rule (a row at least 50% worse at p ≤ 0.01) applied to the scenario runs above (CI does not run them: the harness is not part of this series): `transport/grpc`:
 ```
-# default invocation: per-request and steady-state benchmarks
-go test ./transport/internal/connpool ./transport/grpc ./transport/http -run '^$' -bench . -benchmem
-
-# everything, scenarios included
-POOL_SCENARIOS=1 go test ./transport/internal/connpool -run '^$' -bench .            -benchmem -count 10
-POOL_SCENARIOS=1 go test ./transport/grpc              -run '^$' -bench BenchmarkPool   -benchmem -count 10
-POOL_SCENARIOS=1 go test ./transport/http              -run '^$' -bench BenchmarkH2Pool -benchmem -count 10
-
-# compare two revisions
-benchstat before.txt after.txt
+sec/op: PoolSpikeRefusedDials +550.19% (p=0.000)
+B/op: PoolSpikeRefusedDials +128.02% (p=0.000)
+allocs/op: PoolSpikeRefusedDials +128.62% (p=0.000)
+spike-ms: PoolSpikeRefusedDials +554.70% (p=0.000)
 ```
-
-### What `main` does today
-
-Medians of 10 runs on this PR's code (the same as `main` plus these files), on one machine with 96 CPUs. Treat them as a yardstick for comparing revisions, not as absolute numbers.
-
-<details><summary>All results: `transport/internal/connpool`</summary>
-
-| Benchmark | Metric | Median | Min – max |
-|---|---|---|---|
-| `ScaleUpFailingDials` | B/op | 61.7 KiB | 61.3 KiB – 69.2 KiB |
-| `ScaleUpFailingDials` | allocs/op | 897 | 893 – 1,011 |
-| `ScaleUpRamp/connect=0s` | ramp-ms | 5.59 | 5.2 – 5.88 |
-| `ScaleUpRamp/connect=0s` | dials | 9 | 9 – 9 |
-| `ScaleUpRamp/connect=0s` | B/op | 94.6 KiB | 93.6 KiB – 102 KiB |
-| `ScaleUpRamp/connect=0s` | allocs/op | 1,345 | 1,343 – 1,360 |
-| `ScaleUpRamp/connect=25ms` | ramp-ms | 217 | 215 – 218 |
-| `ScaleUpRamp/connect=25ms` | dials | 9 | 9 – 9 |
-| `ScaleUpRamp/connect=25ms` | B/op | 95.5 KiB | 95.3 KiB – 95.7 KiB |
-| `ScaleUpRamp/connect=25ms` | allocs/op | 1,366 | 1,363 – 1,371 |
-| `ScaleUpRamp/connect=5ms` | ramp-ms | 49.2 | 47.7 – 51.5 |
-| `ScaleUpRamp/connect=5ms` | dials | 9 | 9 – 9 |
-| `ScaleUpRamp/connect=5ms` | B/op | 96 KiB | 95.4 KiB – 96.6 KiB |
-| `ScaleUpRamp/connect=5ms` | allocs/op | 1,367 | 1,366 – 1,371 |
-
-</details>
-
-<details><summary>All results: `transport/grpc`</summary>
-
-| Benchmark | Metric | Median | Min – max |
-|---|---|---|---|
-| `PoolBrokenConnection` | err/op | 0.886 | 0.884 – 0.889 |
-| `PoolBrokenConnection` | B/op | 1.86 MiB | 1.85 MiB – 1.86 MiB |
-| `PoolBrokenConnection` | allocs/op | 22,744 | 22,646 – 22,778 |
-| `PoolColdStart/handshake=0s/burst=1` | burst-ms | 0.218 | 0.214 – 0.23 |
-| `PoolColdStart/handshake=0s/burst=1` | err/op | 0 | 0 – 0 |
-| `PoolColdStart/handshake=0s/burst=1` | B/op | 202 KiB | 202 KiB – 203 KiB |
-| `PoolColdStart/handshake=0s/burst=1` | allocs/op | 1,091 | 1,091 – 1,091 |
-| `PoolColdStart/handshake=0s/burst=64` | burst-ms | 1.54 | 1.49 – 1.6 |
-| `PoolColdStart/handshake=0s/burst=64` | err/op | 0 | 0 – 0 |
-| `PoolColdStart/handshake=0s/burst=64` | B/op | 1.21 MiB | 1.21 MiB – 1.22 MiB |
-| `PoolColdStart/handshake=0s/burst=64` | allocs/op | 15,796 | 15,795 – 15,797 |
-| `PoolColdStart/handshake=20ms/burst=1` | burst-ms | 20.4 | 20.4 – 20.5 |
-| `PoolColdStart/handshake=20ms/burst=1` | err/op | 0 | 0 – 0 |
-| `PoolColdStart/handshake=20ms/burst=1` | B/op | 203 KiB | 202 KiB – 205 KiB |
-| `PoolColdStart/handshake=20ms/burst=1` | allocs/op | 1,089 | 1,089 – 1,091 |
-| `PoolColdStart/handshake=20ms/burst=64` | burst-ms | 21.5 | 21.3 – 21.7 |
-| `PoolColdStart/handshake=20ms/burst=64` | err/op | 0 | 0 – 0 |
-| `PoolColdStart/handshake=20ms/burst=64` | B/op | 1.21 MiB | 1.19 MiB – 1.22 MiB |
-| `PoolColdStart/handshake=20ms/burst=64` | allocs/op | 15,794 | 15,788 – 15,798 |
-| `PoolRamp/handshake=0s` | ramp-ms | 26 | 24.4 – 28.1 |
-| `PoolRamp/handshake=0s` | dials | 8 | 8 – 8 |
-| `PoolRamp/handshake=0s` | B/op | 26.4 MiB | 25.2 MiB – 27.5 MiB |
-| `PoolRamp/handshake=0s` | allocs/op | 390,803 | 373,528 – 408,853 |
-| `PoolRamp/handshake=20ms` | ramp-ms | 59 | 58.4 – 61.1 |
-| `PoolRamp/handshake=20ms` | dials | 8 | 8 – 8 |
-| `PoolRamp/handshake=20ms` | B/op | 41.7 MiB | 40.9 MiB – 42.7 MiB |
-| `PoolRamp/handshake=20ms` | allocs/op | 634,222 | 623,363 – 649,626 |
-| `PoolSpike/handshake=0s` | spike-ms | 136 | 132 – 143 |
-| `PoolSpike/handshake=0s` | err/op | 0 | 0 – 0 |
-| `PoolSpike/handshake=0s` | conns | 6 | 6 – 6 |
-| `PoolSpike/handshake=0s` | extra-dials | 5 | 5 – 5 |
-| `PoolSpike/handshake=0s` | B/op | 31.2 MiB | 31.1 MiB – 31.2 MiB |
-| `PoolSpike/handshake=0s` | allocs/op | 478,249 | 477,853 – 478,703 |
-| `PoolSpike/handshake=20ms` | spike-ms | 151 | 150 – 153 |
-| `PoolSpike/handshake=20ms` | err/op | 0 | 0 – 0 |
-| `PoolSpike/handshake=20ms` | conns | 6 | 6 – 6 |
-| `PoolSpike/handshake=20ms` | extra-dials | 5 | 5 – 5 |
-| `PoolSpike/handshake=20ms` | B/op | 31.3 MiB | 31.1 MiB – 31.5 MiB |
-| `PoolSpike/handshake=20ms` | allocs/op | 477,796 | 477,213 – 478,315 |
-| `PoolSpikeRefusedDials` | spike-ms | 64.7 | 59.6 – 69.9 |
-| `PoolSpikeRefusedDials` | err/op | 0.876 | 0.862 – 0.889 |
-| `PoolSpikeRefusedDials` | conns | 2.67 | 2.6 – 2.79 |
-| `PoolSpikeRefusedDials` | extra-dials | 1.67 | 1.6 – 1.79 |
-| `PoolSpikeRefusedDials` | B/op | 13 MiB | 12.8 MiB – 13.3 MiB |
-| `PoolSpikeRefusedDials` | allocs/op | 206,408 | 202,601 – 210,624 |
-| `PoolSteadyState/callers=1` | err/op | 0 | 0 – 0 |
-| `PoolSteadyState/callers=1` | conns | 1 | 1 – 1 |
-| `PoolSteadyState/callers=1` | B/op | 15.1 KiB | 15.1 KiB – 15.2 KiB |
-| `PoolSteadyState/callers=1` | allocs/op | 250 | 250 – 250 |
-| `PoolSteadyState/callers=256` | err/op | 0 | 0 – 0 |
-| `PoolSteadyState/callers=256` | conns | 4 | 4 – 4 |
-| `PoolSteadyState/callers=256` | B/op | 15.1 KiB | 15.1 KiB – 15.1 KiB |
-| `PoolSteadyState/callers=256` | allocs/op | 230 | 230 – 230 |
-| `PoolSteadyState/callers=32` | err/op | 0 | 0 – 0 |
-| `PoolSteadyState/callers=32` | conns | 1 | 1 – 1 |
-| `PoolSteadyState/callers=32` | B/op | 15.5 KiB | 15.4 KiB – 15.7 KiB |
-| `PoolSteadyState/callers=32` | allocs/op | 231 | 231 – 231 |
-
-</details>
-
-<details><summary>All results: `transport/http`</summary>
-
-| Benchmark | Metric | Median | Min – max |
-|---|---|---|---|
-| `H2PoolColdStart/connect=20ms/burst=64` | burst-ms | 21.7 | 21.4 – 21.9 |
-| `H2PoolColdStart/connect=20ms/burst=64` | err/op | 0 | 0 – 0 |
-| `H2PoolColdStart/connect=20ms/burst=64` | B/op | 763 KiB | 745 KiB – 766 KiB |
-| `H2PoolColdStart/connect=20ms/burst=64` | allocs/op | 8,538 | 8,282 – 8,556 |
-| `H2PoolColdStart/handshake=20ms/burst=64` | burst-ms | 20.9 | 20.8 – 21 |
-| `H2PoolColdStart/handshake=20ms/burst=64` | err/op | 0 | 0 – 0 |
-| `H2PoolColdStart/handshake=20ms/burst=64` | B/op | 774 KiB | 772 KiB – 779 KiB |
-| `H2PoolColdStart/handshake=20ms/burst=64` | allocs/op | 8,306 | 8,298 – 8,554 |
-| `H2PoolColdStart/instant/burst=64` | burst-ms | 1.22 | 1.12 – 1.39 |
-| `H2PoolColdStart/instant/burst=64` | err/op | 0 | 0 – 0 |
-| `H2PoolColdStart/instant/burst=64` | B/op | 742 KiB | 739 KiB – 778 KiB |
-| `H2PoolColdStart/instant/burst=64` | allocs/op | 8,268 | 8,263 – 8,298 |
-| `H2PoolColdStartDeadline` | overshoot-ms | 70.9 | 70.8 – 71.1 |
-| `H2PoolColdStartDeadline` | err/op | 1 | 1 – 1 |
-| `H2PoolColdStartDeadline` | B/op | 338 KiB | 335 KiB – 340 KiB |
-| `H2PoolColdStartDeadline` | allocs/op | 4,088 | 4,080 – 4,091 |
-| `H2PoolGracefulGoAway` | inflight-failed | 16 | 16 – 16 |
-| `H2PoolGracefulGoAway` | B/op | 301 KiB | 292 KiB – 308 KiB |
-| `H2PoolGracefulGoAway` | allocs/op | 2,182 | 2,114 – 2,270 |
-| `H2PoolHalfOpen` | recover-ms | 6,020 | 6,016 – 6,022 |
-| `H2PoolHalfOpen` | B/op | 412 KiB | 380 KiB – 426 KiB |
-| `H2PoolHalfOpen` | allocs/op | 4,616 | 4,514 – 4,831 |
-| `H2PoolHungListener` | spike-ms | 653 | 643 – 685 |
-| `H2PoolHungListener` | err/op | 0.338 | 0.331 – 0.344 |
-| `H2PoolHungListener` | conns | 6 | 6 – 6 |
-| `H2PoolHungListener` | extra-dials | 5 | 5 – 5 |
-| `H2PoolHungListener` | B/op | 19.1 MiB | 18.6 MiB – 20.1 MiB |
-| `H2PoolHungListener` | allocs/op | 215,512 | 214,797 – 216,664 |
-| `H2PoolRamp/connect=0s` | ramp-ms | 15.1 | 14.3 – 16.4 |
-| `H2PoolRamp/connect=0s` | dials | 8 | 8 – 8 |
-| `H2PoolRamp/connect=0s` | B/op | 15.9 MiB | 15.6 MiB – 16.4 MiB |
-| `H2PoolRamp/connect=0s` | allocs/op | 179,182 | 175,729 – 186,887 |
-| `H2PoolRamp/connect=20ms` | ramp-ms | 175 | 174 – 176 |
-| `H2PoolRamp/connect=20ms` | dials | 8 | 8 – 8 |
-| `H2PoolRamp/connect=20ms` | B/op | 140 MiB | 136 MiB – 141 MiB |
-| `H2PoolRamp/connect=20ms` | allocs/op | 1,612,609 | 1,557,656 – 1,630,873 |
-| `H2PoolServerStreamLimit` | spike-ms | 1,125 | 1,124 – 1,126 |
-| `H2PoolServerStreamLimit` | err/op | 0 | 0 – 0 |
-| `H2PoolServerStreamLimit` | conns | 4 | 4 – 4 |
-| `H2PoolServerStreamLimit` | extra-dials | 3 | 3 – 3 |
-| `H2PoolServerStreamLimit` | B/op | 23.7 MiB | 23.2 MiB – 24.6 MiB |
-| `H2PoolServerStreamLimit` | allocs/op | 260,956 | 260,274 – 266,172 |
-| `H2PoolSpike/connect=20ms` | spike-ms | 148 | 148 – 150 |
-| `H2PoolSpike/connect=20ms` | err/op | 0 | 0 – 0 |
-| `H2PoolSpike/connect=20ms` | conns | 6 | 6 – 6 |
-| `H2PoolSpike/connect=20ms` | extra-dials | 5 | 5 – 5 |
-| `H2PoolSpike/connect=20ms` | B/op | 23 MiB | 22.9 MiB – 23.1 MiB |
-| `H2PoolSpike/connect=20ms` | allocs/op | 256,392 | 256,233 – 256,527 |
-| `H2PoolSpike/handshake=20ms` | spike-ms | 131 | 126 – 1,105 |
-| `H2PoolSpike/handshake=20ms` | err/op | 0 | 0 – 0 |
-| `H2PoolSpike/handshake=20ms` | conns | 6 | 6 – 6 |
-| `H2PoolSpike/handshake=20ms` | extra-dials | 5 | 5 – 5 |
-| `H2PoolSpike/handshake=20ms` | B/op | 23.1 MiB | 22.9 MiB – 24.3 MiB |
-| `H2PoolSpike/handshake=20ms` | allocs/op | 256,688 | 256,490 – 259,133 |
-| `H2PoolSpike/instant` | spike-ms | 130 | 128 – 131 |
-| `H2PoolSpike/instant` | err/op | 0 | 0 – 0 |
-| `H2PoolSpike/instant` | conns | 6 | 6 – 6 |
-| `H2PoolSpike/instant` | extra-dials | 5 | 5 – 5 |
-| `H2PoolSpike/instant` | B/op | 23.3 MiB | 23 MiB – 23.4 MiB |
-| `H2PoolSpike/instant` | allocs/op | 256,284 | 255,930 – 256,665 |
-| `H2PoolSpikeRefusedDials` | spike-ms | 414 | 411 – 415 |
-| `H2PoolSpikeRefusedDials` | err/op | 0 | 0 – 0 |
-| `H2PoolSpikeRefusedDials` | conns | 1 | 1 – 1 |
-| `H2PoolSpikeRefusedDials` | extra-dials | 679 | 655 – 745 |
-| `H2PoolSpikeRefusedDials` | B/op | 22.9 MiB | 22.5 MiB – 23.6 MiB |
-| `H2PoolSpikeRefusedDials` | allocs/op | 257,126 | 256,396 – 258,042 |
-| `H2PoolSteadyState/callers=1` | err/op | 0 | 0 – 0 |
-| `H2PoolSteadyState/callers=1` | conns | 1 | 1 – 1 |
-| `H2PoolSteadyState/callers=1` | B/op | 11.1 KiB | 11.1 KiB – 11.3 KiB |
-| `H2PoolSteadyState/callers=1` | allocs/op | 122 | 122 – 122 |
-| `H2PoolSteadyState/callers=256` | err/op | 0 | 0 – 0 |
-| `H2PoolSteadyState/callers=256` | conns | 4 | 4 – 4 |
-| `H2PoolSteadyState/callers=256` | B/op | 11.5 KiB | 11.5 KiB – 11.7 KiB |
-| `H2PoolSteadyState/callers=256` | allocs/op | 123 | 122 – 123 |
-| `H2PoolSteadyState/callers=32` | err/op | 0 | 0 – 0 |
-| `H2PoolSteadyState/callers=32` | conns | 1 | 1 – 1 |
-| `H2PoolSteadyState/callers=32` | B/op | 11.6 KiB | 11.6 KiB – 11.7 KiB |
-| `H2PoolSteadyState/callers=32` | allocs/op | 122 | 122 – 122 |
-
-</details>
-
-The numbers that the later PRs move:
-
-- **Ramp (PR 2).** `ScaleUpRamp` takes 217 ms to reach 9 connections when connecting takes 25 ms (one connect time per connection, 9 dials). With real servers, `PoolRamp` (gRPC) takes 26 ms and 59 ms (0 and 20 ms handshake) and `H2PoolRamp` 15 ms and 175 ms (0 and 20 ms connect time), with 8 dials each.
-- **Dial storms (PR 2).** `ScaleUpFailingDials`: 77 dial attempts in 400 ms while every dial fails. `H2PoolSpikeRefusedDials`: 679 extra dials during a spike of about 410 ms against a destination that refuses every new connection. `PoolSpikeRefusedDials` (gRPC): 88% of the calls fail at once, on connections that never connected (`err/op` 0.876).
-- **A broken gRPC connection (PR 3).** `PoolBrokenConnection`: 89% of the calls fail (`err/op` 0.886), because the connection that cannot connect has no requests in flight and so looks the least loaded.
-- **The first HTTP/2 dial (PR 4).** `H2PoolColdStartDeadline`: the slowest call returns 71 ms after its deadline.
-- **GOAWAY and connections that stop answering (PR 5).** `H2PoolGracefulGoAway`: 16 requests in flight at the GOAWAY fail. `H2PoolHalfOpen`: the pool does not recover within the benchmark's 6 s window (60 timeouts). `H2PoolHungListener`: 34% of the calls fail (`err/op` 0.338) while new connections reach a server that never answers.
-- **Steady states that must not move.** At 256 callers the pool settles at 4 connections (`PoolSteadyState`, `H2PoolSteadyState`), and a spike of 400 callers leaves 6 (`PoolSpike`, `H2PoolSpike`).
 
 ## Test Plan
 
-- Every package builds (`internal/cover` excepted: it does not compile with the Go 1.26 toolchain used here, on `main` as well, because of its pinned `golang.org/x/tools`), `go vet ./transport/...` is clean (its `stdversion` check confirms nothing newer than Go 1.23 is used), and the three packages pass `gofmt -s`, `goimports`, `golint`, `staticcheck` and `errcheck -ignoretests` with the filters `make lint` uses.
-- The benchmarks were run on this PR's code with and without `POOL_SCENARIOS`; every scenario completes, reports its metrics and exits cleanly. The packages' `TestMain` leak checks (goleak) run after the benchmarks, so a scenario that leaked a goroutine or a connection would fail the run.
-- The same files were run on every later commit of this stack, unchanged, to produce the before/after tables in the later PRs.
-- What CI's `benchcompare` sees: the benchmark set it runs for a PR touching these packages (`-bench=. -count=6 -benchtime=1s`, scenarios skipped), replayed on 4-CPU slices of a shared machine for `main` and this PR. The slices are not equally fast: the same code on the fastest and the slowest of them differs by 7% for the median benchmark and by 25% for the largest (of 83 benchmarks). So the replay is run as six repetitions of `-count=1` with the trees rotated over six slices, every tree meeting every slice once, and the six runs of a tree are put together as one `-count=6` run:
+Added in this PR:
 
-**CI regression rule: no row flagged.** (289 rows compared, 15 changed significantly)
+- `transport/internal/connpool/backoff_test.go`
+  - The schedule: `TestScaleUpBackoff` (1 s doubling to 30 s, jitter bounds) and `TestScaleUpBackoffNeverShrinksAsFailuresGrow`.
+  - The bookkeeping: `TestNoteDialFailureStartsBackoff`, `TestNoteDialFailureInsideBackoffDoesNotLengthenIt`, `TestNoteDialFailureAfterBackoffLengthensIt`, `TestNoteDialSuccessEndsBackoff`, `TestNoteDialSuccessWithoutBackoffChangesNothing`.
+  - The gate in the scaler: `TestScaler_TryScaleUpBacksOffAfterFailedDial`, `TestScaler_TryScaleUpDialsAgainOnceBackoffEnds`, `TestScaler_TryScaleUpGateAppliesToMinConnectionFill`, `TestScaler_MonitorFillIsNotGatedByBackoff`, `TestScaler_FillFailureStartsBackoff`.
+  - Reuse still works while backing off: `TestHasReactivatableConn`, `TestScaler_BackoffStillReactivatesConnections`, `TestScaler_BackoffMinFillStillReactivates`, `TestScaler_BackoffWithNothingToReactivateStartsNoRound`, `TestScaler_ReactivateWhileBackingOffReportsMetrics`, `TestScaler_ReactivateWhileBackingOffWithNothingToReactivate`.
+  - The regression: `TestScaler_TryScaleUpDialStormDuringOutage` (32 goroutines keep asking for a scale-up for 200 ms while every dial fails after a millisecond; exactly one failed dial is allowed, and `main` dials again after every failure).
+  - A failed fill does not go on to dial for the load: `TestScaler_FailedFillDoesNotDialForTheLoad`; a round started during a backoff never dials for the load or for the minimum: `TestScaler_RoundStartedDuringBackoffNeverDialsForTheLoad`, `TestScaler_RoundDuringBackoffDoesNotDialToFillTheMinimum`.
+  - The clock and the counter: `TestNoteDialFailureCountsFromPoolCreation` (a backoff is a point on the pool's own monotonic clock), `TestNoteDialFailureCountsEachBackoffOnce`.
+- `transport/internal/connpool/engine_test.go`
+  - `AddReadyConn`: publishes only once ready; a failed `Ready` closes the connection and does not publish it; a failed dial skips `Ready`; without a hook it is `AddConn`; `AddConn` and `Start` never call `Ready`; `Ready` gets a context bounded by the ready timeout and gives up when it takes too long; stopping the pool ends the wait, including when `Ready` returns successfully as the pool stops.
+  - `TestConnsNeeded` (sizing, including cases that tell 69 streams per connection from 70 and from 60, and the rounding at exact multiples of 69).
+  - What a round reports is what it did: `TestScaler_TryScaleUpLogsOnlyWhatHappened`, and `TestScaler_TryScaleUpReactivationAtMaxConnectionsIsNotBlocked` (a pool at `MaxConnections` that gets what it needs by reactivating a connection is not counted or logged as blocked).
+  - The scaler: dials in parallel sized by the load; the dial count; reactivates before dialing and never more than needed; a partial failure counts as progress and a total failure backs off once; only ready connections are published; a failed `Ready` is a failed dial; min-fill waits for ready and gives up on a connection that never becomes ready; stopping during a parallel round waits for every dial; connections dialed after stop are closed; and `TestScaler_ParallelScaleUpNeverExceedsMaxConnections`, which hammers `TryScaleUp` from many goroutines while dials take time, with room for a few connections only.
+- `transport/grpc/loopback_test.go`: the helpers of the gRPC tests that run a real Outbound against a gRPC server on loopback: a server whose answer a test can delay (`startLoopbackServer`) and a client around a started Outbound with one peer (`loopbackClient`), which can count the pool's ready connections and wait for a number of them.
+- `transport/grpc/peer_ready_test.go`, with a real gRPC server: `TestWaitForConnReady`, `TestNewPeerWaitsForNewConnectionsToBeReady`, and end to end: the dials of one scale-up run at once; a connection the scaler adds is not in the pool until connected; under a real load every request is served by a ready connection while others connect; a destination that refuses new connections while old ones keep working costs no requests and is not redialed in a loop; stopping while connections are connecting does not wait for them.
+- `transport/http/h2_scale_up_test.go`, with real h2c servers: `TestH2ScaleUpDialsInParallelSizedByLoad` and, against a listener that refuses connections, `TestH2ScaleUpBacksOffFromRefusedConnections` (one round of refused dials, then a backoff, every request still served, and the pool growing once dials work again). Both drive the pool's load with `pumpStreams`, which sets the number of requests in flight directly, so they do not depend on how many requests a wall-clock load keeps in flight.
+
+How they were checked:
+
+- On this commit on its own: every package builds (`internal/cover` excepted: it does not compile with the Go 1.26 toolchain used here, on `main` as well, because of its pinned `golang.org/x/tools`), `go vet ./transport/...` is clean (its `stdversion` check confirms nothing newer than Go 1.23 is used), and `go test ./transport/internal/connpool/... ./transport/grpc/... ./transport/http/...` passes. On the head of the stack, `go test ./transport/...` and a `-race` run of the three packages pass.
+- The new tests were run 20 times under `-race` on 64 CPUs, and 10 times on two CPUs only (so goroutines wait for each other): all 59 tests passed 20 times in a row (grpc 7, http 2, connpool 50).
+- Mutation check: with the scale-up backoff left permanently off, 17 of the 59 tests added here fail (`TestH2ScaleUpBacksOffFromRefusedConnections`, `TestNoteDialFailureStartsBackoff`, `TestNoteDialSuccessEndsBackoff`, `TestScaleUpRefusedConnectionsNeverReachRequests`, `TestScaler_BackoffStillReactivatesConnections`, `TestScaler_BackoffWithNothingToReactivateStartsNoRound`, `TestScaler_FailedFillDoesNotDialForTheLoad`, `TestScaler_FillFailureStartsBackoff`, `TestScaler_FillGivesUpWhenAConnectionNeverBecomesReady`, `TestScaler_MonitorFillIsNotGatedByBackoff`, `TestScaler_RoundDuringBackoffDoesNotDialToFillTheMinimum`, `TestScaler_RoundStartedDuringBackoffNeverDialsForTheLoad`, …).
+- Mutation check: with scale-up reverted to one connection per trigger, published as soon as it is dialed, 26 of the 59 tests added here fail (`TestAddReadyConn_GivesUpWhenReadyTakesTooLong`, `TestAddReadyConn_PoolStopCancelsTheWait`, `TestAddReadyConn_PoolStoppedWhileReadyReturnsSuccessfully`, `TestAddReadyConn_PublishesOnlyOnceReady`, `TestAddReadyConn_ReadyContext`, `TestAddReadyConn_ReadyFailureClosesAndDoesNotPublish`, `TestConnsNeeded`, `TestH2ScaleUpBacksOffFromRefusedConnections`, `TestH2ScaleUpDialsInParallelSizedByLoad`, `TestScaleUpDialsConnectionsInParallel`, `TestScaleUpPublishesOnlyConnectedConnections`, `TestScaleUpRefusedConnectionsNeverReachRequests`, …).
+- Mutation check: with a scale-up sized for 70 streams a connection instead of 69, 2 of the 59 tests added here fail (`TestConnsNeeded`, `TestScaler_TryScaleUpDialCount`).
+- Mutation check: with a scale-up sized for the scale-down threshold (60 streams), 4 of the 59 tests added here fail (`TestConnsNeeded`, `TestScaler_TryScaleUpDialCount`, `TestScaler_TryScaleUpPublishesOnlyReadyConnections`, `TestScaler_TryScaleUpReactivatesBeforeDialing`).
+- Mutation check: with no cap on the number of parallel dials, 2 of the 59 tests added here fail (`TestScaler_TryScaleUpDialCount`, `TestScaler_TryScaleUpDialsInParallelSizedByLoad`).
+- Mutation check: with the backoff clock counting from 1970 instead of from the pool's creation, 2 of the 59 tests added here fail (`TestNoteDialFailureCountsFromPoolCreation`, `TestNoteDialFailureStartsBackoff`).
+- Not caught by any test: a backoff measured on the wall clock instead of the monotonic clock (`backoffNow` reading `p.createdAt.Round(0)`, which drops the monotonic reading). It behaves the same unless the wall clock is stepped during a backoff, which a test cannot do; that `backoffNow` uses the monotonic clock is stated in its comment and is not checked by a test.
+- Mutation check: with a round whose min-fill dial failed going on to dial for the load, 1 of the 59 tests added here fail (`TestScaler_FailedFillDoesNotDialForTheLoad`).
+- Mutation check: with a round that starts during a backoff going on to fill the minimum by dialing, 1 of the 59 tests added here fail (`TestScaler_RoundDuringBackoffDoesNotDialToFillTheMinimum`).
+- Mutation check: with backoffs not counted, 1 of the 59 tests added here fail (`TestNoteDialFailureCountsEachBackoffOnce`).
+- **Mutation sweep.** Each statement this commit adds to production code was changed mechanically, one change at a time (a comparison or boolean operator flipped, an `if` condition forced true or false, a call, an assignment, an increment or a bare `return` deleted, a returned `true` or `false` flipped; log calls left alone), and the tests of the file's package (for `connpool`, also those of the gRPC and HTTP transports) were run on each change, 8 changes at a time, each run in a network namespace of its own because some existing tests listen on fixed ports (`127.0.0.1:8888`, for one). That is 129 changes; 1 does not compile, and the tests fail on 121 of the other 128. As a control, 8 unchanged copies went through the same runs, and all of them passed. 7 survive, and they make no difference to what the code does:
+  - `internal/connpool/backoff.go:45`: `<` changed to `<=` in `for i := 1; i < failures && d < maxScaleUpBackoff; i++ {`. The doubled delay is 1, 2, 4, 8, 16, 32 s and never exactly the 30 s cap.
+  - `internal/connpool/backoff.go:61`: `<` changed to `<=` in `return retryAfter != 0 && p.backoffNow() < retryAfter`. Differs only when the clock reads exactly the retry time, to the nanosecond.
+  - `internal/connpool/backoff.go:75`: `>` changed to `>=` in `if retryAfter := p.retryAfterNano.Load(); retryAfter > now {`. Differs only when the clock reads exactly the retry time, to the nanosecond.
+  - `internal/connpool/backoff.go:88`: the condition `p.retryAfterNano.Load() == 0` forced to `false`. A fast path: the two stores it skips write zero over zero.
+  - `internal/connpool/backoff.go:89`: `return` deleted. A fast path: the two stores it skips write zero over zero.
+  - `internal/connpool/scaler.go:227`: `>` changed to `>=` in `if cfg.MaxConnections > 0 && p.connectionCount() >= cfg.MaxConnections {`. A line that was already there (this commit changed only where the connection count comes from): it differs only for MaxConnections of 0, which config validation rejects.
+  - `internal/connpool/scaler.go:570`: the condition `n == 1` forced to `false`. A single dial runs on the caller's goroutine instead of one more goroutine, with the same result.
+- Lint: `gofmt -s`, `goimports`, `go vet`, `golint`, `staticcheck` and `errcheck -ignoretests` report nothing in the three packages.
+- What CI's `benchcompare` sees: the benchmark set it runs for a PR touching these packages (`-bench=. -count=6 -benchtime=1s`), replayed on 4-CPU slices of a shared machine for `main` and this PR. The slices are not equally fast: the same code on the fastest and the slowest of them differs by 7% for the median benchmark and by 24% for the largest (of 83 benchmarks, two runs of `main` on each slice). So the replay is run as six repetitions of `-count=1` with the trees rotated over six slices, every tree meeting every slice once, and the six runs of a tree are put together as one `-count=6` run. Two copies of `main` (the same binaries) go through it as well: of its 289 rows, none differs at p ≤ 0.05, and the CI rule flags nothing. `main` against this PR:
+
+**CI regression rule: no row flagged.** (289 rows compared, 5 changed significantly)
 
 <details><summary>CI benchmark replay, main vs this PR: rows that changed significantly</summary>
 
 | Benchmark | Metric | Before | After | Change |
 |---|---|---|---|---|
-| `H2CConnectionReads/bytes=1024/parallel=false/buffered=false` | sec/op | 34.36µ | 32.87µ | -4.33% (p=0.015 n=6) |
-| `H2CConnectionReads/bytes=1024/parallel=false/buffered=false` | B/s | 28.42Mi | 29.71Mi | +4.51% (p=0.015 n=6) |
-| `H2CConnectionReads/bytes=1024/parallel=false/buffered=false` | B/op | 8.007Ki | 7.590Ki | -5.21% (p=0.002 n=6) |
-| `H2CConnectionReads/bytes=1024/parallel=false/buffered=false` | allocs/op | 96.00 | 90.00 | -6.25% (p=0.002 n=6) |
-| `H2CConnectionReads/bytes=1024/parallel=false/buffered=true` | sec/op | 33.18µ | 30.71µ | -7.43% (p=0.009 n=6) |
-| `H2CConnectionReads/bytes=1024/parallel=false/buffered=true` | B/s | 29.44Mi | 31.80Mi | +8.02% (p=0.009 n=6) |
-| `H2CConnectionReads/bytes=1024/parallel=false/buffered=true` | B/op | 7.768Ki | 7.581Ki | -2.41% (p=0.002 n=6) |
-| `H2CConnectionReads/bytes=1024/parallel=false/buffered=true` | allocs/op | 93.00 | 90.00 | -3.23% (p=0.002 n=6) |
-| `H2CConnectionReads/bytes=1024/parallel=true/buffered=false` | B/op | 7.592Ki | 7.598Ki | +0.08% (p=0.004 n=6) |
-| `H2CConnectionReads/bytes=1024/parallel=true/buffered=true` | B/op | 7.602Ki | 7.599Ki | -0.04% (p=0.013 n=6) |
-| `H2CConnectionReads/bytes=32768/parallel=true/buffered=false` | sec/op | 44.56µ | 45.37µ | +1.82% (p=0.015 n=6) |
-| `H2CConnectionReads/bytes=32768/parallel=true/buffered=false` | B/s | 701.3Mi | 688.8Mi | -1.79% (p=0.015 n=6) |
-| `HandlerCreateSpan/noop` | sec/op | 27.68n | 26.52n | -4.21% (p=0.041 n=6) |
-| `RequestGetBody/sad_path:_one_Body_read,_one_GetBody_calls,_valid_Request.Body` | sec/op | 173.4n | 183.3n | +5.74% (p=0.026 n=6) |
-| `RequestGetBody/saddest_path:_one_Body_read,_multiple_GetBody_calls,_valid_Request.Body` | sec/op | 529.9n | 558.6n | +5.42% (p=0.041 n=6) |
+| `ConfigResolverGet/NoProvider` | sec/op | 12.23n | 12.00n | -1.88% (p=0.002 n=6) |
+| `ConfigResolverGet/ProviderUnchanged` | sec/op | 40.24n | 39.18n | -2.63% (p=0.002 n=6) |
+| `ConfigResolverGet/ProviderUnchangedParallel` | sec/op | 6.857n | 7.054n | +2.87% (p=0.002 n=6) |
+| `HTTP2GoAway/sad_path:_no-op_middleware,_one_GOAWAY,_valid_Request.Body` | sec/op | 198.4µ | 185.5µ | -6.50% (p=0.015 n=6) |
+| `RequestGetBody/saddest_path:_one_Body_read,_multiple_GetBody_calls,_valid_Request.Body` | sec/op | 1.207µ | 1.308µ | +8.37% (p=0.041 n=6) |
 
 </details>
 
-This PR's production code is `main`'s, so this comparison is the replay's noise floor: of its 289 rows, 15 differ at p ≤ 0.05 (about what 289 comparisons give by chance), none by more than 8.0%, and the CI rule flags nothing. The replays in the later PRs are the same experiment, so they can be read against this floor.
+The largest change is 8.4%, far from the 50% the rule looks for. Three of the five rows are `ConfigResolverGet` (−1.9%, −2.6% and +2.9%, at 12, 40 and 7 ns an operation), a benchmark of code that this series does not touch: at that size a different layout of the binary moves a row by a few percent, and p = 0.002, the lowest that six runs against six can give, is what a constant offset of one build looks like. `RequestGetBody` (+8.4%, p = 0.041) does not use the connection pool, and `HTTP2GoAway` with one GOAWAY is 6.5% faster.
+
+- Contended micro-benchmarks and steady-state calls, 6 interleaved rounds of every tree of the stack on the whole machine (before = `main`, after = this PR):
+
+**Cost per request, fake connections**
+
+| Benchmark | Metric | Before | After | Change |
+|---|---|---|---|---|
+| `PickConn/conns=1` | sec/op | 64.61n | 64.03n | ~ (p=0.699 n=6) |
+| `PickConn/conns=16` | sec/op | 137.9n | 140.6n | ~ (p=0.240 n=6) |
+| `PickConn/conns=4` | sec/op | 116.6n | 121.8n | ~ (p=0.240 n=6) |
+| `PickConn/conns=50` | sec/op | 126.5n | 129.5n | ~ (p=0.394 n=6) |
+| `TryScaleUpIdle/conns=16` | sec/op | 192.8n | 187.1n | -2.98% (p=0.026 n=6) |
+| `TryScaleUpIdle/conns=4` | sec/op | 162.8n | 162.8n | ~ (p=1.000 n=6) |
+| `TryScaleUpIdle/conns=50` | sec/op | 192.4n | 196.5n | ~ (p=0.132 n=6) |
+| `TryScaleUpSaturated/conns=1` | sec/op | 189.6n | 189.3n | ~ (p=0.818 n=6) |
+| `TryScaleUpSaturated/conns=16` | sec/op | 214.8n | 195.8n | -8.89% (p=0.041 n=6) |
+| `TryScaleUpSaturated/conns=4` | sec/op | 186.6n | 170.1n | ~ (p=0.132 n=6) |
+| `TryScaleUpSaturated/conns=50` | sec/op | 205.5n | 203.8n | ~ (p=0.818 n=6) |
+
+<details><summary>Interleaved runs, rows that changed: `transport/internal/connpool` (2 changed, 31 unchanged)</summary>
+
+| Benchmark | Metric | Before | After | Change |
+|---|---|---|---|---|
+| `TryScaleUpIdle/conns=16` | sec/op | 192.8n | 187.1n | -2.98% (p=0.026 n=6) |
+| `TryScaleUpSaturated/conns=16` | sec/op | 214.8n | 195.8n | -8.89% (p=0.041 n=6) |
+
+</details>
+
+<details><summary>Interleaved runs, rows that changed: `transport/grpc` (0 changed, 15 unchanged)</summary>
+
+_No row changed significantly._
+
+</details>
+
+<details><summary>Interleaved runs, rows that changed: `transport/http` scenarios (1 changed, 14 unchanged)</summary>
+
+| Benchmark | Metric | Before | After | Change |
+|---|---|---|---|---|
+| `H2PoolSteadyState/callers=256` | B/op | 11.80Ki | 11.83Ki | +0.19% (p=0.017 n=6) |
+
+</details>
+
+<details><summary>Interleaved runs, rows that changed: `transport/http` existing benchmarks (8 changed, 92 unchanged)</summary>
+
+| Benchmark | Metric | Before | After | Change |
+|---|---|---|---|---|
+| `H2CConnectionReads/bytes=32768/parallel=false/buffered=false` | sec/op | 59.91µ | 61.09µ | +1.97% (p=0.009 n=6) |
+| `H2CConnectionReads/bytes=32768/parallel=false/buffered=false` | B/s | 521.6Mi | 511.5Mi | -1.93% (p=0.009 n=6) |
+| `H2CConnectionReads/bytes=32768/parallel=false/buffered=false` | server-writes/op | 5.084 | 5.090 | +0.11% (p=0.048 n=6) |
+| `H2CConnectionReads/bytes=32768/parallel=true/buffered=false` | B/op | 8.713Ki | 8.749Ki | +0.40% (p=0.041 n=6) |
+| `H2ConnectionContention/conns=1` | sec/op | 1.676µ | 1.584µ | -5.46% (p=0.004 n=6) |
+| `H2ConnectionContention/conns=2` | sec/op | 1.630µ | 1.551µ | -4.85% (p=0.002 n=6) |
+| `H2ConnectionContention/conns=2` | mutex-wait-sec/op | 93.73µ | 73.27µ | -21.82% (p=0.004 n=6) |
+| `H2ConnectionContention/conns=8` | sec/op | 1.702µ | 1.644µ | -3.41% (p=0.024 n=6) |
+
+</details>
+
+No row is slower with statistical significance, with one exception that has nothing to do with the pool: `H2CConnectionReads/bytes=32768/parallel=false/buffered=false` reads 2.0% slower (p=0.009), while the other seven rows of that benchmark do not move. `TryScaleUpIdle/conns=16` is 3% lower and `TryScaleUpSaturated/conns=16` 9% lower, and `H2ConnectionContention` 3–5% lower at three of its four sizes; I do not read any of that as a gain. With 96 goroutines contending on the pool's counters and its scale-up flag, the micro-benchmark rows depend on how a build happens to lay out its memory, and `TryScaleUpSaturated/conns=1`, which runs the same code, is the same on both (189.6 ns on `main`, 189.3 ns here). One run of the six of this PR reads 136 ns on that row where every other run of every tree reads 168–201 ns, so a single run of it would mislead.
 
 ## Risk
 
-[x]Low
-[ ]Medium
+[ ]Low
+[x]Medium
 [ ]High
 
 ### Reason:
-Test-only change: three new `_test.go` files, no production code, no public API. The only cost is CI time: the default benchmark invocation now also runs the per-request and steady-state benchmarks (the scenarios stay skipped), which adds about 2¼ minutes (on the 4-CPU slice used here, a run goes from 12½ to 14¾ minutes) to the benchcompare phase for these packages.
+This changes the core scaling path of both transports: how many connections a scale-up adds, and, for gRPC, when a new connection becomes visible to requests. It is bounded: at most 8 connections per round, never beyond `MaxConnections`, one round at a time, and the number of connections a given load settles at is the one it settles at today. When dials fail the pool dials less, never more, and keeps serving from the connections it has (including reactivating idle or draining ones). Startup (`Pool.Start`), the first connection and the HTTP/2 publishing of new connections are unchanged. The trade-offs are called out above: several connections can be dialed at once, a gRPC connection that does not connect within 5 s is dropped and redialed instead of being kept while it connects, a burst that arrives while a gRPC connection connects is served by the existing connections only, and a destination that recovers is re-dialed only when the backoff ends, up to 37.5 s after the last failed round.
 
 RELEASE NOTES:
-N/a
+Connection pools (gRPC and HTTP/2) now size a scale-up from the load and dial the connections in parallel (at most 8 at a time), so an HTTP/2 pool that is far under capacity catches up in a few connect times instead of one per connection, and back off from dialing (1 s doubling to 30 s, with jitter) after failed dials instead of redialing on every request while a destination refuses connections. gRPC connections added by a scale-up are used only once they are connected. New metric `<prefix>_scale_up_backoffs_total`; `<prefix>_dial_failures_total` now also counts a gRPC connection that was dialed but did not become ready in time.
