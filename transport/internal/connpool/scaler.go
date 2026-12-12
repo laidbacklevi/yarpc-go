@@ -21,6 +21,7 @@
 package connpool
 
 import (
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -31,6 +32,9 @@ import (
 // interval for the scaling monitor. Values below this would cause excessive
 // pool churn and are clamped at runtime.
 const defaultScalingMonitorInterval = 30 * time.Second
+
+// maxParallelDials is the most connections the pool dials at the same time.
+const maxParallelDials = 4
 
 // runScalingMonitor runs as a background goroutine for the lifetime of the
 // pool. It periodically evaluates whether connections should be added or
@@ -81,13 +85,11 @@ func (p *Pool[T]) scalingMonitorInterval() time.Duration {
 	}
 }
 
-// EvaluateScaling runs one monitor pass: fill to MinConnections (when scaling
-// is enabled), idle cleanup, then a scale-down check.
+// EvaluateScaling runs one monitor pass: fill to the floor, idle cleanup, then
+// a scale-down check. The floor is MinConnections when scaling is on and one
+// connection otherwise. An empty pool is filled either way.
 func (p *Pool[T]) EvaluateScaling() {
-	cfg := p.Config()
-	if cfg.DynamicScalingEnabled {
-		p.ensureMinConnections()
-	}
+	p.ensureMinConnections()
 	p.CleanupIdleConns()
 	p.MaybeScaleDown()
 	p.sampleStreamMetrics()
@@ -188,14 +190,18 @@ func (p *Pool[T]) activeConnCount() int {
 }
 
 // ensureMinConnections reactivates idle/draining connections, then dials,
-// until the pool meets MinConnections.
+// until the pool meets ScaleDownFloor. Scaling on fills to MinConnections.
+// Scaling off, or a zero MinConnections, fills to one so the pool is never
+// left with nothing.
 func (p *Pool[T]) ensureMinConnections() {
-	if p.activeConnCount() >= minConnectionTarget(p.Config()) {
+	if p.activeConnCount() >= ScaleDownFloor(p.Config()) {
 		return
 	}
 	if !atomic.CompareAndSwapInt32(&p.isScaling, 0, 1) {
 		return
 	}
+	// Deferred first so that it runs after the slot is released.
+	defer p.replenishIfWanted()
 	defer atomic.StoreInt32(&p.isScaling, 0)
 	if p.shutdownStarted.Load() || p.ctx.Err() != nil {
 		return
@@ -203,10 +209,183 @@ func (p *Pool[T]) ensureMinConnections() {
 	p.fillToMinConnections()
 }
 
-// fillToMinConnections grows active connections to the MinConnections floor.
-// Idle and draining connections are reused before dialing. Caller must hold
-// isScaling (or be the only scale-up worker).
+// Replenish refills the pool to ScaleDownFloor in the background and returns
+// at once. Idle and draining connections are reactivated before dialing. On
+// dial failure it waits out the backoff and retries until the pool reaches
+// its floor or stops, so a peer that stays down is redialed indefinitely,
+// with the backoff capped at dialBackoffMax.
+func (p *Pool[T]) Replenish() {
+	if p.activeConnCount() >= ScaleDownFloor(p.Config()) {
+		return
+	}
+	// Set before the CAS so a worker releasing isScaling cannot miss it.
+	p.fillWanted.Store(true)
+	if !atomic.CompareAndSwapInt32(&p.isScaling, 0, 1) {
+		return
+	}
+	p.addingCount.Add(1)
+	defer p.addingCount.Add(-1)
+	if p.shutdownStarted.Load() || p.ctx.Err() != nil {
+		atomic.StoreInt32(&p.isScaling, 0)
+		return
+	}
+	p.connWg.Add(1)
+	go func() {
+		defer p.connWg.Done()
+		for {
+			p.fillWanted.Store(false)
+			p.refill()
+			atomic.StoreInt32(&p.isScaling, 0)
+			if !p.fillWanted.Load() || p.ctx.Err() != nil {
+				return
+			}
+			if !atomic.CompareAndSwapInt32(&p.isScaling, 0, 1) {
+				return
+			}
+		}
+	}()
+}
+
+// Warm dials the pool up to its floor once, in the background, so the first
+// call finds a connection already established.
+//
+// Unlike Replenish it makes a single attempt: a failed dial is not retried and
+// does not start the backoff, so warming a peer that is down costs nothing and
+// the first call dials as it would have without Warm. It does nothing if the
+// pool is at its floor or a fill or scale-up is already running.
+func (p *Pool[T]) Warm() {
+	if p.activeConnCount() >= ScaleDownFloor(p.Config()) {
+		return
+	}
+	if !atomic.CompareAndSwapInt32(&p.isScaling, 0, 1) {
+		return
+	}
+	p.addingCount.Add(1)
+	defer p.addingCount.Add(-1)
+	if p.shutdownStarted.Load() || p.ctx.Err() != nil {
+		atomic.StoreInt32(&p.isScaling, 0)
+		return
+	}
+	p.connWg.Add(1)
+	go func() {
+		defer p.connWg.Done()
+		p.fill(false)
+		atomic.StoreInt32(&p.isScaling, 0)
+		p.replenishIfWanted()
+	}()
+}
+
+// replenishIfWanted runs the refill that a Replenish asked for while the slot
+// was taken. It is called after the slot is released.
+func (p *Pool[T]) replenishIfWanted() {
+	if p.fillWanted.Load() {
+		p.Replenish()
+	}
+}
+
+// refill brings the pool up to its floor, waiting out the dial backoff between
+// attempts. The wait ends early on any pool change (see notify). Caller holds
+// isScaling, which also pauses CleanupIdleConns while refill waits.
+func (p *Pool[T]) refill() {
+	for p.ctx.Err() == nil {
+		stalled := p.fill(true)
+		// Taken before the checks below so a change after them is not missed.
+		changed := p.waiter()
+		if p.activeConnCount() >= ScaleDownFloor(p.Config()) {
+			return
+		}
+		d, _ := p.backoff.remaining(time.Now())
+		if d <= 0 {
+			if stalled {
+				// The backoff has since ended; dial again.
+				continue
+			}
+			// Short because of MaxConnections, not dial failures. The next
+			// AcquireConn, Retire or monitor pass refills again.
+			return
+		}
+		t := time.NewTimer(d)
+		select {
+		case <-t.C:
+		case <-changed:
+			t.Stop()
+		case <-p.ctx.Done():
+			t.Stop()
+			return
+		}
+	}
+}
+
+// dialBatch dials up to min(n, maxParallelDials) connections concurrently and
+// returns how many were added and the first error. It dials nothing while the
+// backoff is running. A failed dial starts the backoff; a connection that is
+// ready on arrival ends it. Caller holds isScaling.
+func (p *Pool[T]) dialBatch(n int) (dialed int, firstErr error) {
+	return p.dial(n, true)
+}
+
+// dial is dialBatch; backoffOnFailure is false only for Warm.
+func (p *Pool[T]) dial(n int, backoffOnFailure bool) (dialed int, firstErr error) {
+	n = min(n, maxParallelDials)
+	if n <= 0 {
+		return 0, nil
+	}
+	if d, _ := p.backoff.remaining(time.Now()); d > 0 {
+		return 0, nil
+	}
+	p.dialing.Add(int32(n))
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for i := 1; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[i] = p.dialOne(backoffOnFailure)
+		}()
+	}
+	errs[0] = p.dialOne(backoffOnFailure)
+	wg.Wait()
+	// Wake AcquireConn waiters so they can return the error if every dial
+	// failed.
+	p.notify()
+	for _, err := range errs {
+		if err == nil {
+			dialed++
+		} else if firstErr == nil {
+			firstErr = err
+		}
+	}
+	return dialed, firstErr
+}
+
+// dialOne is one dial of a batch.
+func (p *Pool[T]) dialOne(backoffOnFailure bool) error {
+	defer p.dialing.Add(-1)
+	w, err := p.AddConn()
+	if err != nil {
+		if backoffOnFailure && p.ctx.Err() == nil {
+			p.backoff.fail(time.Now(), err)
+		}
+		return err
+	}
+	if w.IsReady() {
+		p.backoff.succeed()
+	}
+	return nil
+}
+
+// fillToMinConnections grows active connections to ScaleDownFloor.
+// Idle and draining connections are reused before dialing, and what is missing
+// is dialed up to maxParallelDials at a time. Caller must hold isScaling (or be
+// the only scale-up worker).
 func (p *Pool[T]) fillToMinConnections() {
+	p.fill(true)
+}
+
+// fill is fillToMinConnections; backoffOnFailure is false only for Warm. It
+// reports whether it stopped short because a dial failed or the backoff is
+// running.
+func (p *Pool[T]) fill(backoffOnFailure bool) (stalled bool) {
 	reactivated := 0
 	dialed := 0
 	for {
@@ -214,8 +393,9 @@ func (p *Pool[T]) fillToMinConnections() {
 			return
 		}
 		cfg := p.Config()
-		target := minConnectionTarget(cfg)
-		if target < 1 || p.activeConnCount() >= target {
+		target := ScaleDownFloor(cfg)
+		short := target - p.activeConnCount()
+		if short <= 0 {
 			break
 		}
 		if p.ReactivateIdleConn() {
@@ -223,30 +403,44 @@ func (p *Pool[T]) fillToMinConnections() {
 			p.metrics.IncIdleReactivation()
 			continue
 		}
-		if cfg.MaxConnections > 0 && int(p.connCount.Load()) >= cfg.MaxConnections {
-			break
+		if cfg.MaxConnections > 0 {
+			room := cfg.MaxConnections - p.slotsUsed()
+			if room <= 0 {
+				break
+			}
+			short = min(short, room)
 		}
-		if _, err := p.AddConn(); err != nil {
-			p.Logger.Warn(p.LogPrefix+": failed to fill connection pool to minConnections",
+		got, err := p.dial(short, backoffOnFailure)
+		dialed += got
+		for range got {
+			p.metrics.IncScaleUp()
+		}
+		if err != nil && p.ctx.Err() == nil {
+			p.logger().Warn(p.LogPrefix+": failed to fill connection pool to minConnections",
 				zap.String("peer", p.ID),
 				zap.Int("minConnections", target),
 				zap.Error(err))
-			return
 		}
-		dialed++
-		p.metrics.IncScaleUp()
+		if got == 0 || err != nil {
+			stalled = true
+			if dialed == 0 && reactivated == 0 {
+				return stalled
+			}
+			break
+		}
 	}
 	if reactivated > 0 || dialed > 0 {
 		cfg := p.Config()
-		p.Logger.Info(p.LogPrefix+": scaling up connection pool; filling minConnections",
+		p.logger().Info(p.LogPrefix+": scaling up connection pool; filling minConnections",
 			zap.String("peer", p.ID),
 			zap.Int("reactivated", reactivated),
 			zap.Int("dialed", dialed),
-			zap.Int("minConnections", minConnectionTarget(cfg)),
+			zap.Int("minConnections", ScaleDownFloor(cfg)),
 			zap.Int("active_connections", p.activeConnCount()),
 			zap.Int32("total_connections", p.connCount.Load()))
 		p.RefreshMetrics()
 	}
+	return stalled
 }
 
 // MaybeScaleDown checks whether the pool can be reduced by one connection.
@@ -255,6 +449,12 @@ func (p *Pool[T]) fillToMinConnections() {
 // band, and never below ScaleDownFloor. When scaling is off, extras drain
 // toward 1 regardless of load; in-flight streams finish on the draining
 // connection, then the idle timeout closes it.
+//
+// Connections that have never been ready are drained first. A connection that
+// was ready and is now recovering is never drained (its transport retires it
+// if recovery fails), and the last ready connection is always kept. All active
+// connections count as capacity in the load check, as in TryScaleUp.
+//
 // Lock-free read path: loads an immutable snapshot via atomic.Pointer.Load().
 // The state mutation uses TransitionState so that concurrent reactivation by
 // TryScaleUp is mutually exclusive with the draining transition.
@@ -263,9 +463,17 @@ func (p *Pool[T]) MaybeScaleDown() {
 
 	conns := p.LoadConns()
 	active := make([]*Wrapper[T], 0, len(conns))
+	var neverReady, ready []*Wrapper[T]
 	for _, c := range conns {
-		if c.IsActive() {
-			active = append(active, c)
+		if !c.IsActive() {
+			continue
+		}
+		active = append(active, c)
+		switch {
+		case c.IsReady():
+			ready = append(ready, c)
+		case !c.EverReady():
+			neverReady = append(neverReady, c)
 		}
 	}
 
@@ -292,10 +500,20 @@ func (p *Pool[T]) MaybeScaleDown() {
 		}
 	}
 
+	candidates := neverReady
+	if len(candidates) == 0 {
+		// Keep the last ready connection even if recovering ones hold the
+		// pool above its floor.
+		if len(ready) < 2 {
+			return
+		}
+		candidates = ready
+	}
+
 	// Scaling on: drain the most-loaded conn so survivors keep burst capacity.
 	// Scaling off: drain the least-loaded extra so traffic stays on the busy one.
 	var target *Wrapper[T]
-	for _, c := range active {
+	for _, c := range candidates {
 		if target == nil {
 			target = c
 			continue
@@ -312,9 +530,7 @@ func (p *Pool[T]) MaybeScaleDown() {
 		return
 	}
 
-	// Use CAS so that a concurrent reactivation by TryScaleUp cannot race
-	// with this draining transition on the same connection.
-	if !target.TransitionState(StateActive, StateDraining) {
+	if !p.tryDrain(target, floor) {
 		return
 	}
 
@@ -322,15 +538,36 @@ func (p *Pool[T]) MaybeScaleDown() {
 	// metrics are aggregated across peers (not tagged by peer), so the per-pool
 	// detail lives here instead. Logs can safely carry the pool ID without the
 	// cardinality concerns that affect metrics.
-	p.Logger.Info(p.LogPrefix+": scaling down connection pool; marked connection for draining",
+	p.logger().Info(p.LogPrefix+": scaling down connection pool; marked connection for draining",
 		zap.String("peer", p.ID),
 		zap.Int("active_connections_before", len(active)),
 		zap.Int("active_connections_after", len(active)-1),
 		zap.Int32("total_streams", totalStreams),
 		zap.Int32("drained_conn_stream_count", target.StreamCount()),
+		zap.Bool("drained_conn_ready", target.IsReady()),
 		zap.Int32("scale_down_threshold", scaleDownThreshold))
 	p.metrics.IncScaleDown()
 	p.RefreshMetrics()
+}
+
+func (p *Pool[T]) tryDrain(target *Wrapper[T], floor int) bool {
+	p.stateMu.Lock()
+	defer p.stateMu.Unlock()
+
+	// A watcher may have retired a connection since the target was chosen, so
+	// recheck the floor and that another connection can take over.
+	if p.activeConnCount() <= floor {
+		return false
+	}
+	if !target.IsReady() {
+		return !target.EverReady() && target.TransitionState(StateActive, StateDraining)
+	}
+	for _, c := range p.LoadConns() {
+		if c != target && c.IsActive() && c.IsReady() && (p.ConfirmReady == nil || p.ConfirmReady(c.Conn)) {
+			return target.TransitionState(StateActive, StateDraining)
+		}
+	}
+	return false
 }
 
 // CleanupIdleConns advances draining connections with zero streams to the idle
@@ -384,7 +621,7 @@ func (p *Pool[T]) CleanupIdleConns() {
 		p.metrics.IncClosed()
 		// Info: closing an idle connection shrinks the pool, so surface it in
 		// logs for scaling debuggability (metrics are not tagged by peer).
-		p.Logger.Info(p.LogPrefix+": scaling down connection pool; closing idle connection after timeout",
+		p.logger().Info(p.LogPrefix+": scaling down connection pool; closing idle connection after timeout",
 			zap.String("peer", p.ID),
 			zap.Duration("idle_duration", now.Sub(c.IdleSince())),
 			zap.Int32("total_connections", p.connCount.Load()))
@@ -403,9 +640,9 @@ func (p *Pool[T]) CleanupIdleConns() {
 // connection capacity. It receives leastLoadedConn -- the connection with the
 // fewest active streams, as selected by PickConn. If even the least-loaded
 // connection is at or above the scale-up threshold then all connections are
-// over budget and the pool needs to grow. It first tries to reactivate an
-// existing idle connection (avoiding a new dial); only if none are available
-// does it open a new connection, subject to the MaxConnections cap.
+// over budget and the pool grows by scaleUpNeed connections. It first
+// reactivates idle connections (avoiding a dial); only the remainder is
+// dialed, subject to MaxConnections and the dial backoff.
 // isScaling is atomically set to 1 on entry (via CAS) and reset to 0 when
 // the goroutine finishes -- this serves a dual purpose: it ensures at most one
 // scale-up goroutine runs at a time, and it signals CleanupIdleConns to hold
@@ -418,8 +655,7 @@ func (p *Pool[T]) TryScaleUp(leastLoadedConn *Wrapper[T]) {
 
 	threshold := int32(float64(cfg.MaxConcurrentStreams) * cfg.ScaleUpThreshold)
 	needMin := p.activeConnCount() < minConnectionTarget(cfg)
-	needLoad := leastLoadedConn != nil && leastLoadedConn.StreamCount() >= threshold
-	if !needMin && !needLoad {
+	if !needMin && !p.overBudget(leastLoadedConn, threshold) {
 		return
 	}
 
@@ -439,6 +675,8 @@ func (p *Pool[T]) TryScaleUp(leastLoadedConn *Wrapper[T]) {
 	go func() {
 		defer func() {
 			atomic.StoreInt32(&p.isScaling, 0)
+			// A refill asked for while this one held the slot.
+			p.replenishIfWanted()
 			p.connWg.Done()
 		}()
 
@@ -458,30 +696,40 @@ func (p *Pool[T]) TryScaleUp(leastLoadedConn *Wrapper[T]) {
 			return
 		}
 		threshold := int32(float64(cfg.MaxConcurrentStreams) * cfg.ScaleUpThreshold)
-		if leastLoadedConn.StreamCount() < threshold {
+		need := p.scaleUpNeed(leastLoadedConn, threshold)
+		if need <= 0 {
 			return
 		}
 
-		// Prefer reactivating an idle connection over dialing a new one.
-		if p.ReactivateIdleConn() {
+		// Prefer reactivating idle connections over dialing new ones.
+		reactivated := 0
+		for reactivated < need && p.ReactivateIdleConn() {
+			reactivated++
+			p.metrics.IncIdleReactivation()
+		}
+		if reactivated > 0 {
 			// Logged at Info so pool scaling is debuggable from logs (metrics
 			// are aggregated across peers and not tagged by peer).
-			p.Logger.Info(p.LogPrefix+": scaling up connection pool; reactivated idle connection",
+			p.logger().Info(p.LogPrefix+": scaling up connection pool; reactivated idle connection",
 				zap.String("peer", p.ID),
+				zap.Int("reactivated", reactivated),
 				zap.Int32("active_conn_stream_count", leastLoadedConn.StreamCount()),
 				zap.Int32("scale_up_threshold", threshold),
 				zap.Int32("total_connections", p.connCount.Load()))
-			p.metrics.IncIdleReactivation()
 			p.RefreshMetrics()
+		}
+		need -= reactivated
+		if need <= 0 {
 			return
 		}
 
-		// No idle connection available; dial a new one if below the cap.
-		// connCount is maintained atomically -- no mutex needed for this check.
-		if int(p.connCount.Load()) >= cfg.MaxConnections {
+		// No idle connection left to reuse; dial new ones if below the cap.
+		// Connections that are retiring do not count: they are leaving.
+		room := cfg.MaxConnections - p.slotsUsed()
+		if room <= 0 {
 			p.metrics.IncScaleUpBlocked()
 			if p.atMaxConnectionsLogged.CompareAndSwap(false, true) {
-				p.Logger.Info(p.LogPrefix+": cannot scale up connection pool; at max connections",
+				p.logger().Info(p.LogPrefix+": cannot scale up connection pool; at max connections",
 					zap.String("peer", p.ID),
 					zap.Int32("total_connections", p.connCount.Load()),
 					zap.Int("max_connections", cfg.MaxConnections))
@@ -489,21 +737,62 @@ func (p *Pool[T]) TryScaleUp(leastLoadedConn *Wrapper[T]) {
 			return
 		}
 
-		if _, err := p.AddConn(); err != nil {
-			p.Logger.Warn(p.LogPrefix+": failed to scale up connection pool",
+		got, err := p.dialBatch(min(need, room))
+		for range got {
+			p.metrics.IncScaleUp()
+		}
+		if err != nil && p.ctx.Err() == nil {
+			p.logger().Warn(p.LogPrefix+": failed to scale up connection pool",
 				zap.String("peer", p.ID),
 				zap.Error(err))
-		} else {
+		}
+		if got > 0 {
 			// Logged at Info so pool scaling is debuggable from logs (metrics
 			// are aggregated across peers and not tagged by peer).
-			p.Logger.Info(p.LogPrefix+": scaling up connection pool; opened new connection",
+			p.logger().Info(p.LogPrefix+": scaling up connection pool; opened new connection",
 				zap.String("peer", p.ID),
+				zap.Int("opened", got),
 				zap.Int32("active_conn_stream_count", leastLoadedConn.StreamCount()),
 				zap.Int32("scale_up_threshold", threshold),
 				zap.Int32("total_connections", p.connCount.Load()))
-			p.metrics.IncScaleUp()
 		}
 	}()
+}
+
+// overBudget reports whether the load calls for another connection.
+func (p *Pool[T]) overBudget(leastLoaded *Wrapper[T], threshold int32) bool {
+	return p.scaleUpNeed(leastLoaded, threshold) > 0
+}
+
+// scaleUpNeed is how many more connections are needed to bring the average
+// in-flight load under threshold; zero or less means none. It is zero unless
+// the least-loaded connection is at the threshold.
+//
+// Not-yet-ready connections count as capacity: otherwise a slow dial would
+// leave the ready ones looking saturated and every call would dial more, up
+// to MaxConnections. When all are ready the result is at least one.
+func (p *Pool[T]) scaleUpNeed(leastLoaded *Wrapper[T], threshold int32) int {
+	if leastLoaded == nil || leastLoaded.StreamCount() < threshold {
+		return 0
+	}
+	if threshold <= 0 {
+		return 1
+	}
+	var active, streams int64
+	allReady := true
+	for _, c := range p.LoadConns() {
+		if !c.IsActive() {
+			continue
+		}
+		active++
+		streams += int64(c.StreamCount())
+		allReady = allReady && c.IsReady()
+	}
+	need := int(streams/int64(threshold)+1) - int(active)
+	if allReady {
+		need = max(need, 1)
+	}
+	return need
 }
 
 // ReactivateIdleConn finds a connection to bring back to active, avoiding an
@@ -524,6 +813,7 @@ func (p *Pool[T]) ReactivateIdleConn() bool {
 		if c.GetState() == StateIdle && c.ctx.Err() == nil {
 			if c.TransitionState(StateIdle, StateActive) {
 				atomic.StoreInt64(&c.lastIdleAtNano, 0)
+				p.connReactivated()
 				return true
 			}
 		}
@@ -536,6 +826,7 @@ func (p *Pool[T]) ReactivateIdleConn() bool {
 	for _, c := range conns {
 		if c.GetState() == StateDraining && c.ctx != nil && c.ctx.Err() == nil {
 			if c.TransitionState(StateDraining, StateActive) {
+				p.connReactivated()
 				return true
 			}
 		}
@@ -544,11 +835,30 @@ func (p *Pool[T]) ReactivateIdleConn() bool {
 	return false
 }
 
+// hasConnToReactivate reports whether ReactivateIdleConn would find a
+// connection. Reactivation needs no dial, so it is not subject to backoff.
+func (p *Pool[T]) hasConnToReactivate() bool {
+	for _, c := range p.LoadConns() {
+		if s := c.GetState(); (s == StateIdle || s == StateDraining) && c.ctx.Err() == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Pool[T]) connReactivated() {
+	p.notify()
+	if p.OnConnReactivated != nil {
+		p.OnConnReactivated()
+	}
+}
+
 // RefreshMetrics scans the pool and updates the active, draining, and idle
-// connection gauges.
+// connection gauges. Retiring connections are counted as draining.
 func (p *Pool[T]) RefreshMetrics() {
 	conns := p.LoadConns()
 	var active, draining, idle int64
+	retiring := 0
 	for _, c := range conns {
 		switch c.GetState() {
 		case StateActive:
@@ -557,10 +867,13 @@ func (p *Pool[T]) RefreshMetrics() {
 			draining++
 		case StateIdle:
 			idle++
+		case StateRetiring:
+			draining++
+			retiring++
 		}
 	}
 	p.metrics.SetCounts(active, draining, idle)
-	if int(p.connCount.Load()) < p.Config().MaxConnections {
+	if len(conns)-retiring < p.Config().MaxConnections {
 		p.atMaxConnectionsLogged.Store(false)
 	}
 }
